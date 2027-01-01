@@ -6,7 +6,7 @@
   <title>Pinhole Mini</title>
   <style>
     body { font-family: system-ui, sans-serif; padding: 16px; }
-    button { margin-right: 8px; padding: 6px 12px; }
+    button { margin-right: 8px; margin-bottom: 6px; padding: 6px 12px; }
     pre {
       background: #f4f4f4;
       padding: 12px;
@@ -21,8 +21,12 @@
 </head>
 <body>
   <h3>Pinhole Mini</h3>
-  <button id="connectBtn">连接</button>
-  <button id="testBtn" disabled>测试 GET /proxy/</button>
+  <div>
+    <button id="connectBtn">连接</button>
+    <button id="testBtn" disabled>GET /proxy/</button>
+    <button id="postBtn" disabled>POST /proxy/demo</button>
+    <button id="concurrentBtn" disabled>并发 3 请求</button>
+  </div>
   <div id="status">未连接</div>
   <pre id="output"></pre>
 
@@ -34,6 +38,8 @@
 
     const connectBtn = document.getElementById('connectBtn');
     const testBtn = document.getElementById('testBtn');
+    const postBtn = document.getElementById('postBtn');
+    const concurrentBtn = document.getElementById('concurrentBtn');
     const statusEl = document.getElementById('status');
     const outputEl = document.getElementById('output');
 
@@ -42,8 +48,6 @@
     let dc = null;
     let bridgePort = null;
     let swRegistered = false;
-
-    // 缓存提前到达的 ICE candidate
     const candidateQueue = [];
 
     function setStatus(text) {
@@ -76,7 +80,6 @@
       if (!navigator.serviceWorker.controller) {
         throw new Error('Service Worker 尚未控制当前页面');
       }
-
       const mc = new MessageChannel();
       bridgePort = mc.port1;
 
@@ -90,8 +93,6 @@
         { type: 'INIT_PORT' },
         [mc.port2]
       );
-
-      // 给 Service Worker 一点时间处理 INIT_PORT
       await new Promise((r) => setTimeout(r, 50));
     }
 
@@ -123,10 +124,6 @@
         }
       };
 
-      pc.onconnectionstatechange = () => {
-        console.log('[PC]', pc.connectionState);
-      };
-
       dc = pc.createDataChannel('http');
       dc.binaryType = 'arraybuffer';
 
@@ -136,6 +133,8 @@
           await setupBridge();
           setStatus('隧道已建立');
           testBtn.disabled = false;
+          postBtn.disabled = false;
+          concurrentBtn.disabled = false;
         } catch (err) {
           console.error(err);
           setStatus('桥接失败: ' + err.message);
@@ -143,13 +142,10 @@
       };
 
       dc.onclose = () => {
-        console.log('[DC] closed');
         setStatus('隧道已关闭');
         testBtn.disabled = true;
-      };
-
-      dc.onerror = (err) => {
-        console.error('[DC] error', err);
+        postBtn.disabled = true;
+        concurrentBtn.disabled = true;
       };
 
       dc.onmessage = (event) => {
@@ -161,56 +157,29 @@
 
     async function startWebRTC() {
       createPeerConnection();
-
       const offer = await pc.createOffer();
       await pc.setLocalDescription(offer);
-
-      mqttClient.publish(
-        TOPIC,
-        JSON.stringify({
-          type: 'offer',
-          sdp: offer.sdp
-        })
-      );
-      console.log('[WebRTC] offer published');
+      mqttClient.publish(TOPIC, JSON.stringify({ type: 'offer', sdp: offer.sdp }));
     }
 
     async function handleMqttMessage(payload) {
       let msg;
-      try {
-        msg = JSON.parse(payload.toString());
-      } catch (e) {
-        return;
-      }
+      try { msg = JSON.parse(payload.toString()); } catch (_) { return; }
 
       if (msg.type === 'answer') {
         if (!pc || pc.signalingState === 'stable') return;
         await pc.setRemoteDescription(
           new RTCSessionDescription({ type: 'answer', sdp: msg.sdp })
         );
-
         while (candidateQueue.length > 0) {
           const cand = candidateQueue.shift();
-          try {
-            await pc.addIceCandidate(cand);
-          } catch (err) {
-            console.warn('添加缓冲 ICE 候选失败:', err);
-          }
+          try { await pc.addIceCandidate(cand); } catch (err) { console.warn(err); }
         }
       } else if (msg.type === 'candidate') {
         let cand;
-        try {
-          cand = JSON.parse(msg.candidate);
-        } catch (e) {
-          return;
-        }
-
+        try { cand = JSON.parse(msg.candidate); } catch (_) { return; }
         if (pc && pc.remoteDescription) {
-          try {
-            await pc.addIceCandidate(cand);
-          } catch (err) {
-            console.warn('添加 ICE 候选失败:', err);
-          }
+          try { await pc.addIceCandidate(cand); } catch (err) { console.warn(err); }
         } else {
           candidateQueue.push(cand);
         }
@@ -220,18 +189,13 @@
     async function connect() {
       connectBtn.disabled = true;
       testBtn.disabled = true;
+      postBtn.disabled = true;
+      concurrentBtn.disabled = true;
       outputEl.textContent = '';
 
-      // 清理旧连接
       candidateQueue.length = 0;
-      if (mqttClient) {
-        try { mqttClient.end(true); } catch (_) {}
-        mqttClient = null;
-      }
-      if (pc) {
-        try { pc.close(); } catch (_) {}
-        pc = null;
-      }
+      if (mqttClient) { try { mqttClient.end(true); } catch (_) {} mqttClient = null; }
+      if (pc) { try { pc.close(); } catch (_) {} pc = null; }
 
       try {
         setStatus('准备 Service Worker...');
@@ -245,28 +209,17 @@
 
         await new Promise((resolve, reject) => {
           const timer = setTimeout(() => reject(new Error('MQTT 连接超时')), 10000);
-          client.once('connect', () => {
-            clearTimeout(timer);
-            resolve();
-          });
-          client.once('error', (err) => {
-            clearTimeout(timer);
-            reject(err);
-          });
+          client.once('connect', () => { clearTimeout(timer); resolve(); });
+          client.once('error', (err) => { clearTimeout(timer); reject(err); });
         });
 
-        console.log('[MQTT] connected');
         client.subscribe(TOPIC, { qos: 0 });
-
-        client.on('message', (topic, payload) => {
-          handleMqttMessage(payload).catch((err) => {
-            console.error('[MQTT message error]', err);
-          });
+        client.on('message', (_, payload) => {
+          handleMqttMessage(payload).catch(console.error);
         });
 
         setStatus('发送 Offer...');
         await startWebRTC();
-
         setStatus('等待 Agent 应答...');
       } catch (err) {
         console.error(err);
@@ -275,22 +228,60 @@
       }
     }
 
-    async function testProxy() {
-      testBtn.disabled = true;
-      outputEl.textContent = '请求中...';
+    async function testGet() {
+      outputEl.textContent = 'GET 请求中...';
       try {
         const resp = await fetch(PROXY_URL);
         const text = await resp.text();
-        outputEl.textContent = `[${resp.status}]\n${text}`;
+        outputEl.textContent = `[GET ${resp.status}]\n${text.slice(0, 2000)}`;
       } catch (err) {
         outputEl.textContent = 'ERR: ' + err.message;
-      } finally {
-        testBtn.disabled = false;
+      }
+    }
+
+    async function testPost() {
+      outputEl.textContent = 'POST 请求中...';
+      try {
+        const payload = JSON.stringify({
+          hello: 'pinhole',
+          time: new Date().toISOString(),
+          pad: 'A'.repeat(200)
+        });
+        const resp = await fetch('./proxy/demo', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'x-test': 'post-123' },
+          body: payload,
+        });
+        const text = await resp.text();
+        outputEl.textContent = `[POST ${resp.status}]\n${text.slice(0, 2000)}`;
+      } catch (err) {
+        outputEl.textContent = 'ERR: ' + err.message;
+      }
+    }
+
+    async function testConcurrent() {
+      outputEl.textContent = '并发 3 请求中...';
+      const t0 = performance.now();
+      try {
+        const results = await Promise.all([
+          fetch('./proxy/?r=1').then(async r => `GET1 -> ${r.status}, len=${(await r.text()).length}`),
+          fetch('./proxy/?r=2').then(async r => `GET2 -> ${r.status}, len=${(await r.text()).length}`),
+          fetch('./proxy/demo?r=3', {
+            method: 'POST',
+            headers: { 'content-type': 'text/plain' },
+            body: 'concurrent-post-body-' + 'B'.repeat(100)
+          }).then(async r => `POST3 -> ${r.status}, body=${(await r.text()).slice(0, 120)}`),
+        ]);
+        outputEl.textContent = `耗时 ${(performance.now() - t0).toFixed(1)}ms\n` + results.join('\n');
+      } catch (err) {
+        outputEl.textContent = 'ERR: ' + err.message;
       }
     }
 
     connectBtn.addEventListener('click', connect);
-    testBtn.addEventListener('click', testProxy);
+    testBtn.addEventListener('click', testGet);
+    postBtn.addEventListener('click', testPost);
+    concurrentBtn.addEventListener('click', testConcurrent);
   </script>
 </body>
 </html>
