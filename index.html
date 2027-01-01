@@ -19,7 +19,7 @@
     #status { margin: 12px 0; font-weight: bold; }
     #siteFrame {
       width: 100%;
-      height: 420px;
+      height: 440px;
       border: 1px solid #ccc;
       border-radius: 6px;
       margin-top: 12px;
@@ -43,7 +43,6 @@
   <script src="https://unpkg.com/mqtt/dist/mqtt.min.js"></script>
   <script>
     const SECRET = new URLSearchParams(location.search).get('secret') || 'abc123';
-    const TOPIC = `pinhole/${SECRET}/signal`;
     const PROXY_URL = './proxy/';
 
     const connectBtn = document.getElementById('connectBtn');
@@ -60,11 +59,139 @@
     let dc = null;
     let bridgePort = null;
     let swRegistered = false;
+
+    let signalTopic = null;
+    let signalKey = null;
+
     const candidateQueue = [];
+    let sendQueue = [];
+    let pumping = false;
 
     function setStatus(text) {
       statusEl.textContent = text;
       console.log('[status]', text);
+    }
+
+    function bufToHex(buf) {
+      return Array.from(new Uint8Array(buf))
+        .map(b => b.toString(16).padStart(2, '0'))
+        .join('');
+    }
+
+    function b64Encode(u8) {
+      let bin = '';
+      for (let i = 0; i < u8.length; i++) bin += String.fromCharCode(u8[i]);
+      return btoa(bin);
+    }
+
+    function b64Decode(str) {
+      const bin = atob(str);
+      const u8 = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+      return u8;
+    }
+
+    async function deriveSignalMaterial(secret) {
+      const enc = new TextEncoder();
+      const topicHash = await crypto.subtle.digest('SHA-256', enc.encode(secret + ':topic'));
+      const keyHash = await crypto.subtle.digest('SHA-256', enc.encode(secret + ':signal-key'));
+      const topic = 'pinhole/v2/' + bufToHex(topicHash).slice(0, 64);
+      const key = await crypto.subtle.importKey(
+        'raw',
+        keyHash,
+        { name: 'AES-GCM' },
+        false,
+        ['encrypt', 'decrypt']
+      );
+      return { topic, key };
+    }
+
+    async function sealSignal(role, payload) {
+      const inner = {
+        v: 2,
+        role,
+        ts: Date.now(),
+        payload,
+      };
+      const plain = new TextEncoder().encode(JSON.stringify(inner));
+      const nonce = crypto.getRandomValues(new Uint8Array(12));
+      const ctBuf = await crypto.subtle.encrypt(
+        { name: 'AES-GCM', iv: nonce },
+        signalKey,
+        plain
+      );
+      const outer = {
+        nonce: b64Encode(nonce),
+        ct: b64Encode(new Uint8Array(ctBuf)),
+      };
+      return JSON.stringify(outer);
+    }
+
+    async function openSignal(data) {
+      let outer;
+      try {
+        outer = JSON.parse(data);
+      } catch (_) {
+        return null;
+      }
+      if (!outer || typeof outer.nonce !== 'string' || typeof outer.ct !== 'string') {
+        return null;
+      }
+
+      let nonce, ct;
+      try {
+        nonce = b64Decode(outer.nonce);
+        ct = b64Decode(outer.ct);
+      } catch (_) {
+        return null;
+      }
+
+      let plainBuf;
+      try {
+        plainBuf = await crypto.subtle.decrypt(
+          { name: 'AES-GCM', iv: nonce },
+          signalKey,
+          ct
+        );
+      } catch (_) {
+        return null;
+      }
+
+      let env;
+      try {
+        env = JSON.parse(new TextDecoder().decode(plainBuf));
+      } catch (_) {
+        return null;
+      }
+
+      if (!env || env.v !== 2 || env.role !== 'agent') return null;
+      if (typeof env.ts !== 'number' || Math.abs(Date.now() - env.ts) > 120000) {
+        return null;
+      }
+      return env;
+    }
+
+    async function publishSignal(payload) {
+      if (!mqttClient || !mqttClient.connected || !signalTopic) return;
+      const data = await sealSignal('browser', payload);
+      mqttClient.publish(signalTopic, data);
+    }
+
+    async function pumpSend() {
+      if (pumping) return;
+      pumping = true;
+      try {
+        while (sendQueue.length > 0 && dc && dc.readyState === 'open') {
+          if (dc.bufferedAmount > 256 * 1024) {
+            await new Promise((r) => setTimeout(r, 15));
+            continue;
+          }
+          const data = sendQueue.shift();
+          try { dc.send(data); } catch (e) { console.error('dc.send err', e); }
+        }
+      } finally {
+        pumping = false;
+      }
     }
 
     async function ensureServiceWorker() {
@@ -101,8 +228,9 @@
       bridgePort = mc.port1;
 
       bridgePort.onmessage = (event) => {
-        if (event.data && event.data.type === 'SEND' && dc && dc.readyState === 'open') {
-          dc.send(event.data.data);
+        if (event.data && event.data.type === 'SEND') {
+          sendQueue.push(event.data.data);
+          pumpSend();
         }
       };
 
@@ -110,6 +238,7 @@
         { type: 'INIT_PORT' },
         [mc.port2]
       );
+
       await new Promise((r) => setTimeout(r, 50));
     }
 
@@ -129,14 +258,11 @@
       });
 
       pc.onicecandidate = (event) => {
-        if (event.candidate && mqttClient && mqttClient.connected) {
-          mqttClient.publish(
-            TOPIC,
-            JSON.stringify({
-              type: 'candidate',
-              candidate: JSON.stringify(event.candidate)
-            })
-          );
+        if (event.candidate) {
+          publishSignal({
+            type: 'candidate',
+            candidate: event.candidate.toJSON()
+          }).catch(console.error);
         }
       };
 
@@ -145,6 +271,7 @@
         if (pc.iceConnectionState === 'failed') {
           setStatus('连接失败（NAT 穿透失败）');
           connectBtn.disabled = false;
+          publishSignal({ type: 'ice-failed' }).catch(() => {});
         }
       };
 
@@ -153,6 +280,7 @@
 
       dc.onopen = async () => {
         console.log('[DC] open');
+        sendQueue = [];
         try {
           await setupBridge();
           setStatus('隧道已建立');
@@ -164,6 +292,7 @@
       };
 
       dc.onclose = () => {
+        sendQueue = [];
         setStatus('隧道已关闭');
         setTunnelButtons(false);
       };
@@ -179,12 +308,18 @@
       createPeerConnection();
       const offer = await pc.createOffer();
       await pc.setLocalDescription(offer);
-      mqttClient.publish(TOPIC, JSON.stringify({ type: 'offer', sdp: offer.sdp }));
+      await publishSignal({ type: 'offer', sdp: offer.sdp });
     }
 
     async function handleMqttMessage(payload) {
-      let msg;
-      try { msg = JSON.parse(payload.toString()); } catch (_) { return; }
+      const text = typeof payload === 'string'
+        ? payload
+        : new TextDecoder().decode(payload);
+      const env = await openSignal(text);
+      if (!env) return;
+
+      const msg = env.payload;
+      if (!msg || typeof msg !== 'object') return;
 
       if (msg.type === 'answer') {
         if (!pc || pc.signalingState === 'stable') return;
@@ -196,8 +331,8 @@
           try { await pc.addIceCandidate(cand); } catch (err) { console.warn(err); }
         }
       } else if (msg.type === 'candidate') {
-        let cand;
-        try { cand = JSON.parse(msg.candidate); } catch (_) { return; }
+        const cand = msg.candidate;
+        if (!cand) return;
         if (pc && pc.remoteDescription) {
           try { await pc.addIceCandidate(cand); } catch (err) { console.warn(err); }
         } else {
@@ -212,10 +347,17 @@
       outputEl.textContent = '';
 
       candidateQueue.length = 0;
+      sendQueue = [];
+
       if (mqttClient) { try { mqttClient.end(true); } catch (_) {} mqttClient = null; }
       if (pc) { try { pc.close(); } catch (_) {} pc = null; }
 
       try {
+        setStatus('派生信令密钥...');
+        const material = await deriveSignalMaterial(SECRET);
+        signalTopic = material.topic;
+        signalKey = material.key;
+
         setStatus('准备 Service Worker...');
         await ensureServiceWorker();
 
@@ -231,9 +373,10 @@
           client.once('error', (err) => { clearTimeout(timer); reject(err); });
         });
 
-        client.subscribe(TOPIC, { qos: 0 });
+        console.log('[MQTT] connected, topic =', signalTopic);
+        client.subscribe(signalTopic, { qos: 0 });
         client.on('message', (_, payload) => {
-          handleMqttMessage(payload).catch(console.error);
+          handleMqttMessage(payload).catch((err) => console.warn('signal err', err));
         });
 
         setStatus('发送 Offer...');
