@@ -1,23 +1,13 @@
 const SCOPE_PATH = new URL(self.registration.scope).pathname.endsWith('/')
-  ? new URL(self.registration.scope).pathname
-  : new URL(self.registration.scope).pathname + '/';
+    ? new URL(self.registration.scope).pathname
+    : new URL(self.registration.scope).pathname + '/';
 
-// 透明整站代理前缀，例如 "/p/" 或 "/repo/p/"
-const PROXY_PREFIX = SCOPE_PATH + 'p/';
+    // 透明整站代理前缀，例如 "/p/" 或 "/repo/p/"
+    const PROXY_PREFIX = SCOPE_PATH + 'p/';
 
 function toRootPrefix() {
   return PROXY_PREFIX.replace(/\/$/, '');
 }
-
-//// web/sw.js
-//const SCOPE_PATH = new URL(self.registration.scope).pathname;
-//// 将绝对路径改为相对路径 "./p/"
-//const PROXY_PREFIX = './p/';
-//
-//function toRootPrefix() {
-//  // 相对路径下，根前缀始终是 "./p"
-//  return './p';
-//}
 
 let swPort = null;
 let nextId = 1;
@@ -200,19 +190,25 @@ function handleFrame(buf) {
 
     const nullBodyStatus = [101, 204, 205, 304].includes(status);
     let finalBody = merged;
-    const contentType = getHeaderCI(rawHeaders, 'content-type').toLowerCase();
+        const contentType = getHeaderCI(rawHeaders, 'content-type').toLowerCase();
+    ctx.needsRewrite =
+      contentType.includes('text/html') ||
+      contentType.includes('text/css') ||
+      contentType.includes('javascript');
 
     if (!nullBodyStatus && merged.length > 0) {
-      if (contentType.includes('text/html')) {
+    if (contentType.includes('text/html')) {
         const text = new TextDecoder('utf-8').decode(merged);
-        const rewritten = rewriteHtml(text);
-        finalBody = new TextEncoder().encode(rewritten);
-        responseHeaders.set('content-type', 'text/html; charset=utf-8');
+        finalBody = new TextEncoder().encode(rewriteHtml(text));
+        ctx.responseHeaders.set('content-type', 'text/html; charset=utf-8');
       } else if (contentType.includes('text/css')) {
         const text = new TextDecoder('utf-8').decode(merged);
-        const rewritten = rewriteCss(text);
-        finalBody = new TextEncoder().encode(rewritten);
-        responseHeaders.set('content-type', 'text/css; charset=utf-8');
+        finalBody = new TextEncoder().encode(rewriteCss(text));
+        ctx.responseHeaders.set('content-type', 'text/css; charset=utf-8');
+      } else if (contentType.includes('javascript')) {
+        const text = new TextDecoder('utf-8').decode(merged);
+        finalBody = new TextEncoder().encode(rewriteJs(text));
+        ctx.responseHeaders.set('content-type', 'application/javascript; charset=utf-8');
       }
     }
 
@@ -261,6 +257,33 @@ function rewriteLocation(loc) {
   return loc;
 }
 
+function rewriteLocationCalls(code) {
+    if (!code) return code;
+    const root = toRootPrefix();        // 例如 "/PINHOLE/p"
+    const rootNoSlash = root.slice(1);  // 例如 "PINHOLE/p"
+
+    // location.assign('/...') / location.replace('/...')
+    code = code.replace(
+        /((?:window\.)?location\.(?:assign|replace)\s*\(\s*(["']))\x2f(?!\x2f)([^"']*)\2/gi,
+        (match, head, quote, rest) => {
+            if (rest === rootNoSlash || rest.startsWith(rootNoSlash + '\x2f')) return match;
+        return `${head}${root}\x2f${rest}${quote}`;
+    });
+        // location.href = '/...' / location = '/...'
+    code = code.replace(
+        /((?:window\.)?location(?:\.href)?\s*=\s*(["']))\x2f(?!\x2f)([^"']*)\2/gi,
+        (match, head, quote, rest) => {
+      if (rest === rootNoSlash || rest.startsWith(rootNoSlash + '\x2f')) return match;
+      return `${head}${root}\x2f${rest}${quote}`;
+    });
+    return code;
+}
+
+function rewriteJs(js) {
+  return rewriteLocationCalls(js);
+}
+
+
 function rewriteCss(css) {
   const root = toRootPrefix();
   return css
@@ -274,6 +297,7 @@ function rewriteHtml(html) {
 
   const root = toRootPrefix();
   let out = html;
+  out = rewriteLocationCalls(out);
 
   // 仅当原页面本来就有 <base href="/..."> 时才改写它，不凭空注入 <base>
   out = out.replace(
@@ -337,11 +361,11 @@ function buildShimScript() {
   const prefix = PROXY_PREFIX;
   const root = toRootPrefix();
   return `<script data-pinhole-shim="1">
-(function(){
-  var P = ${JSON.stringify(prefix)};
-  var R = ${JSON.stringify(root)};
-  if (window.__PINHOLE_SHIM__) return;
-  window.__PINHOLE_SHIM__ = true;
+    (function(){
+      var P = ${JSON.stringify(prefix)};
+      var R = ${JSON.stringify(root)};
+      if (window.__PINHOLE_SHIM__) return;
+      window.__PINHOLE_SHIM__ = true;
 
   function mapUrl(u) {
     if (typeof u !== 'string') return u;
@@ -360,14 +384,16 @@ function buildShimScript() {
     window.fetch = function(input, init) {
       if (typeof input === 'string') {
         input = mapUrl(input);
-      } else if (input instanceof URL) {
+      }
+        else if (input instanceof URL) {
         var mapped = mapUrl(input.href);
         if (mapped !== input.href) input = new URL(mapped, location.href);
-      } else if (typeof Request !== 'undefined' && input instanceof Request) {
-        var mu = mapUrl(input.url);
-        if (mu !== input.url) input = new Request(mu, input);
       }
-      return origFetch.call(this, input, init);
+        else if (typeof Request !== 'undefined' && input instanceof Request) {
+            var mu = mapUrl(input.url);
+            if (mu !== input.url) input = new Request(mu, input);
+        }
+        return origFetch.call(this, input, init);
     };
   }
 
@@ -392,13 +418,6 @@ function buildShimScript() {
     if (typeof url === 'string') args[0] = mapUrl(url);
     return origOpenWin.apply(this, args);
   };
-
-  try {
-    var origAssign = location.assign.bind(location);
-    var origReplace = location.replace.bind(location);
-    location.assign = function(u) { return origAssign(mapUrl(String(u))); };
-    location.replace = function(u) { return origReplace(mapUrl(String(u))); };
-  } catch (_) {}
 
   document.addEventListener('click', function(e) {
     var a = e.target && e.target.closest && e.target.closest('a[href]');
