@@ -1,9 +1,9 @@
 const SCOPE_PATH = new URL(self.registration.scope).pathname.endsWith('/')
-    ? new URL(self.registration.scope).pathname
-    : new URL(self.registration.scope).pathname + '/';
+  ? new URL(self.registration.scope).pathname
+  : new URL(self.registration.scope).pathname + '/';
 
-    // 透明整站代理前缀，例如 "/p/" 或 "/repo/p/"
-    const PROXY_PREFIX = SCOPE_PATH + 'p/';
+// 例如 "/" 或 "/PINHOLE/"
+const PROXY_PREFIX = SCOPE_PATH + 'p/';
 
 function toRootPrefix() {
   return PROXY_PREFIX.replace(/\/$/, '');
@@ -12,7 +12,7 @@ function toRootPrefix() {
 let swPort = null;
 let nextId = 1;
 const pending = new Map();
-const cookieJar = new Map(); // name -> { name, value, path, expiresAt }
+const cookieJar = new Map();
 
 self.addEventListener('install', (e) => self.skipWaiting());
 self.addEventListener('activate', (e) => e.waitUntil(self.clients.claim()));
@@ -31,25 +31,25 @@ self.addEventListener('message', (e) => {
 self.addEventListener('fetch', (e) => {
   const url = new URL(e.request.url);
 
-  // /p -> /p/
+  // /p 或 /PINHOLE/p -> 补齐末尾斜杠
   if (url.pathname === toRootPrefix()) {
     e.respondWith(Response.redirect(PROXY_PREFIX + url.search, 302));
     return;
   }
 
-  // 1. 透明整站代理：/p/...
+  // 1. 透明整站代理
   if (url.pathname.startsWith(PROXY_PREFIX)) {
     e.respondWith(handleProxyFetch(e.request, url, 'p'));
     return;
   }
 
-  // 2. 保留旧的 /proxy/ 接口测试路由
+  // 2. 旧的 /proxy/ 测试路由
   if (url.pathname.includes('/proxy/')) {
     e.respondWith(handleProxyFetch(e.request, url, 'proxy'));
     return;
   }
 
-  // 3. 根作用域保底：来自 /p/ iframe 的未重写根相对请求
+  // 3. 根作用域下的 Referer 保底
   if (SCOPE_PATH === '/' && e.request.referrer) {
     try {
       const refUrl = new URL(e.request.referrer);
@@ -89,7 +89,13 @@ async function handleProxyFetch(request, url, mode) {
       resolve,
       meta: null,
       headersObj: {},
+      responseHeaders: null,
       chunks: [],
+      needsRewrite: false,
+      nullBody: false,
+      controller: null,
+      cancelled: false,
+      resolved: false,
     });
   });
 
@@ -154,16 +160,82 @@ function handleFrame(buf) {
   const ctx = pending.get(id);
   if (!ctx) return;
 
-  if (typ === 0x04) {
-    ctx.meta = header;
+  if (typ === 0x04) { // RES_START
+    ctx.meta = header || {};
     if (header && Array.isArray(header.setCookies)) {
       updateCookieJar(header.setCookies);
     }
-    ctx.headersObj = header && header.headers ? header.headers : {};
-  } else if (typ === 0x05) {
-    ctx.chunks.push(body);
-  } else if (typ === 0x06) {
+    ctx.headersObj = (header && header.headers) ? header.headers : {};
+
+    const status = ctx.meta.status || 200;
+    const rawHeaders = ctx.headersObj;
+    const responseHeaders = new Headers();
+
+    for (const [k, v] of Object.entries(rawHeaders)) {
+      const lk = k.toLowerCase();
+      if (lk === 'content-encoding' || lk === 'transfer-encoding' ||
+          lk === 'connection' || lk === 'set-cookie') {
+        continue;
+      }
+      const outVal = lk === 'location' ? rewriteLocation(v) : v;
+      try { responseHeaders.set(k, outVal); } catch (_) {}
+    }
+
+    ctx.responseHeaders = responseHeaders;
+
+    const contentType = getHeaderCI(rawHeaders, 'content-type').toLowerCase();
+    ctx.needsRewrite =
+      contentType.includes('text/html') ||
+      contentType.includes('text/css') ||
+      contentType.includes('javascript');
+
+    ctx.nullBody = [101, 204, 205, 304].includes(status);
+
+    if (ctx.needsRewrite) {
+      responseHeaders.delete('content-length');
+    }
+
+    if (ctx.nullBody) {
+      ctx.resolved = true;
+      pending.delete(id);
+      ctx.resolve(new Response(null, { status, headers: responseHeaders }));
+      return;
+    }
+
+    if (!ctx.needsRewrite) {
+      const stream = new ReadableStream({
+        start(controller) {
+          ctx.controller = controller;
+        },
+        cancel() {
+          ctx.cancelled = true;
+          pending.delete(id);
+        },
+      });
+      ctx.resolved = true;
+      ctx.resolve(new Response(stream, { status, headers: responseHeaders }));
+    }
+
+  } else if (typ === 0x05) { // RES_BODY
+    if (ctx.needsRewrite) {
+      if (body && body.length > 0) ctx.chunks.push(body);
+    } else if (ctx.controller && !ctx.cancelled) {
+      if (body && body.length > 0) {
+        try { ctx.controller.enqueue(body); } catch (_) {}
+      }
+    }
+
+  } else if (typ === 0x06) { // RES_END
     pending.delete(id);
+
+    if (!ctx.needsRewrite) {
+      if (ctx.controller && !ctx.cancelled) {
+        try { ctx.controller.close(); } catch (_) {}
+      }
+      return;
+    }
+
+    if (ctx.resolved) return;
 
     const total = ctx.chunks.reduce((a, b) => a + b.length, 0);
     const merged = new Uint8Array(total);
@@ -173,62 +245,49 @@ function handleFrame(buf) {
       off += c.length;
     }
 
-    const status = (ctx.meta && ctx.meta.status) || 200;
-    const rawHeaders = ctx.headersObj || {};
-    const responseHeaders = new Headers();
-
-    for (const [k, v] of Object.entries(rawHeaders)) {
-      const lk = k.toLowerCase();
-      if (lk === 'content-length' || lk === 'content-encoding' ||
-          lk === 'transfer-encoding' || lk === 'connection' ||
-          lk === 'set-cookie') {
-        continue;
-      }
-      const outVal = lk === 'location' ? rewriteLocation(v) : v;
-      try { responseHeaders.set(k, outVal); } catch (_) {}
-    }
-
-    const nullBodyStatus = [101, 204, 205, 304].includes(status);
     let finalBody = merged;
-        const contentType = getHeaderCI(rawHeaders, 'content-type').toLowerCase();
-    ctx.needsRewrite =
-      contentType.includes('text/html') ||
-      contentType.includes('text/css') ||
-      contentType.includes('javascript');
+    const contentType = getHeaderCI(ctx.headersObj, 'content-type').toLowerCase();
+    const headers = ctx.responseHeaders || new Headers();
 
-    if (!nullBodyStatus && merged.length > 0) {
-    if (contentType.includes('text/html')) {
-        const text = new TextDecoder('utf-8').decode(merged);
+    if (merged.length > 0) {
+      const text = new TextDecoder('utf-8').decode(merged);
+      if (contentType.includes('text/html')) {
         finalBody = new TextEncoder().encode(rewriteHtml(text));
-        ctx.responseHeaders.set('content-type', 'text/html; charset=utf-8');
+        headers.set('content-type', 'text/html; charset=utf-8');
       } else if (contentType.includes('text/css')) {
-        const text = new TextDecoder('utf-8').decode(merged);
         finalBody = new TextEncoder().encode(rewriteCss(text));
-        ctx.responseHeaders.set('content-type', 'text/css; charset=utf-8');
+        headers.set('content-type', 'text/css; charset=utf-8');
       } else if (contentType.includes('javascript')) {
-        const text = new TextDecoder('utf-8').decode(merged);
         finalBody = new TextEncoder().encode(rewriteJs(text));
-        ctx.responseHeaders.set('content-type', 'application/javascript; charset=utf-8');
+        headers.set('content-type', 'application/javascript; charset=utf-8');
       }
     }
 
-    ctx.resolve(new Response(nullBodyStatus ? null : finalBody, {
-      status,
-      headers: responseHeaders,
+    ctx.resolved = true;
+    ctx.resolve(new Response(finalBody, {
+      status: ctx.meta ? (ctx.meta.status || 200) : 200,
+      headers,
     }));
-  } else if (typ === 0x07) {
+
+  } else if (typ === 0x07) { // RES_ERROR
     pending.delete(id);
-    ctx.resolve(new Response((header && header.message) || 'Agent error', {
-      status: 502,
-      headers: { 'content-type': 'text/plain; charset=utf-8' },
-    }));
+    const msg = (header && header.message) || 'Agent error';
+    if (ctx.controller && !ctx.cancelled) {
+      try { ctx.controller.error(new Error(msg)); } catch (_) {}
+    } else if (!ctx.resolved) {
+      ctx.resolved = true;
+      ctx.resolve(new Response(msg, {
+        status: 502,
+        headers: { 'content-type': 'text/plain; charset=utf-8' },
+      }));
+    }
   }
 }
 
 function getHeaderCI(obj, name) {
   const target = name.toLowerCase();
   for (const k of Object.keys(obj || {})) {
-    if (k.toLowerCase() === target) return obj[k];
+    if (k.toLowerCase() === target) return String(obj[k] || '');
   }
   return '';
 }
@@ -257,38 +316,36 @@ function rewriteLocation(loc) {
   return loc;
 }
 
-function rewriteLocationCalls(code) {
-    if (!code) return code;
-    const root = toRootPrefix();        // 例如 "/PINHOLE/p"
-    const rootNoSlash = root.slice(1);  // 例如 "PINHOLE/p"
-
-    // location.assign('/...') / location.replace('/...')
-    code = code.replace(
-        /((?:window\.)?location\.(?:assign|replace)\s*\(\s*(["']))\x2f(?!\x2f)([^"']*)\2/gi,
-        (match, head, quote, rest) => {
-            if (rest === rootNoSlash || rest.startsWith(rootNoSlash + '\x2f')) return match;
-        return `${head}${root}\x2f${rest}${quote}`;
-    });
-        // location.href = '/...' / location = '/...'
-    code = code.replace(
-        /((?:window\.)?location(?:\.href)?\s*=\s*(["']))\x2f(?!\x2f)([^"']*)\2/gi,
-        (match, head, quote, rest) => {
-      if (rest === rootNoSlash || rest.startsWith(rootNoSlash + '\x2f')) return match;
-      return `${head}${root}\x2f${rest}${quote}`;
-    });
-    return code;
-}
-
-function rewriteJs(js) {
-  return rewriteLocationCalls(js);
-}
-
-
 function rewriteCss(css) {
+  if (!css) return css;
   const root = toRootPrefix();
   return css
     .replace(/url\(\s*(["']?)\x2f(?!\x2f)/gi, (_, q) => `url(${q}${root}/`)
     .replace(/@import\s+(["'])\x2f(?!\x2f)/gi, (_, q) => `@import ${q}${root}/`);
+}
+
+function rewriteJs(js) {
+  if (!js) return js;
+  const root = toRootPrefix();
+  const rootNoSlash = root.slice(1);
+
+  js = js.replace(
+    /((?:window\.)?location\.(?:assign|replace)\s*\(\s*(["']))\x2f(?!\x2f)([^"']*)\2/gi,
+    (match, head, quote, rest) => {
+      if (rest === rootNoSlash || rest.startsWith(rootNoSlash + '\x2f')) return match;
+      return `${head}${root}\x2f${rest}${quote}`;
+    }
+  );
+
+  js = js.replace(
+    /((?:window\.)?location(?:\.href)?\s*=\s*(["']))\x2f(?!\x2f)([^"']*)\2/gi,
+    (match, head, quote, rest) => {
+      if (rest === rootNoSlash || rest.startsWith(rootNoSlash + '\x2f')) return match;
+      return `${head}${root}\x2f${rest}${quote}`;
+    }
+  );
+
+  return js;
 }
 
 function rewriteHtml(html) {
@@ -296,14 +353,17 @@ function rewriteHtml(html) {
   if (html.includes('data-pinhole-shim="1"')) return html;
 
   const root = toRootPrefix();
+  const rootNoSlash = root.slice(1);
   let out = html;
-  out = rewriteLocationCalls(out);
 
-  // 仅当原页面本来就有 <base href="/..."> 时才改写它，不凭空注入 <base>
+  // 重写内联 onclick / <script> 中的 location.assign('/...') 等
+  out = rewriteJs(out);
+
+  // 仅当原页面本身有 <base href="/..."> 时才改写，不凭空注入 <base>
   out = out.replace(
     /<base\b[^>]*href\s*=\s*(["'])\x2f(?!\x2f)([^"']*)\1[^>]*>/gi,
     (match, quote, rest) => {
-      if (rest === root.slice(1) || rest.startsWith(root.slice(1) + '/')) return match;
+      if (rest === rootNoSlash || rest.startsWith(rootNoSlash + '\x2f')) return match;
       return match.replace(
         /href\s*=\s*(["'])\x2f(?!\x2f)([^"']*)\1/i,
         `href=${quote}${root}/${rest}${quote}`
@@ -311,11 +371,11 @@ function rewriteHtml(html) {
     }
   );
 
-  // 根相对属性：href="/..." / src="/..." / action="/..."
+  // 根相对属性
   out = out.replace(
     /\b(href|src|action|poster|formaction|data)\s*=\s*(["'])\x2f(?!\x2f)([^"']*)\2/gi,
     (match, attr, quote, rest) => {
-      if (rest === root.slice(1) || rest.startsWith(root.slice(1) + '/')) return match;
+      if (rest === rootNoSlash || rest.startsWith(rootNoSlash + '\x2f')) return match;
       return `${attr}=${quote}${root}/${rest}${quote}`;
     }
   );
@@ -324,7 +384,7 @@ function rewriteHtml(html) {
   out = out.replace(
     /\b(href|src|action)\s*=\x2f(?!\x2f)([^\s>]+)/gi,
     (match, attr, rest) => {
-      if (rest === root.slice(1) || rest.startsWith(root.slice(1) + '/')) return match;
+      if (rest === rootNoSlash || rest.startsWith(rootNoSlash + '\x2f')) return match;
       return `${attr}=${root}/${rest}`;
     }
   );
@@ -336,7 +396,7 @@ function rewriteHtml(html) {
       const rewritten = val.replace(
         /(^|,\s*)\x2f(?!\x2f)([^\s,]+)/g,
         (m2, pre, rest) => {
-          if (rest === root.slice(1) || rest.startsWith(root.slice(1) + '/')) return m2;
+          if (rest === rootNoSlash || rest.startsWith(rootNoSlash + '\x2f')) return m2;
           return `${pre}${root}/${rest}`;
         }
       );
@@ -344,11 +404,10 @@ function rewriteHtml(html) {
     }
   );
 
-  // 内联样式/样式块中的 url(/...)
+  // style 内联 url(/...)
   out = out.replace(/url\(\s*(["']?)\x2f(?!\x2f)/gi, (_, q) => `url(${q}${root}/`);
 
   const shim = buildShimScript();
-
   if (/<head[^>]*>/i.test(out)) {
     out = out.replace(/<head[^>]*>/i, (m) => `${m}\n${shim}\n`);
   } else {
@@ -361,17 +420,17 @@ function buildShimScript() {
   const prefix = PROXY_PREFIX;
   const root = toRootPrefix();
   return `<script data-pinhole-shim="1">
-    (function(){
-      var P = ${JSON.stringify(prefix)};
-      var R = ${JSON.stringify(root)};
-      if (window.__PINHOLE_SHIM__) return;
-      window.__PINHOLE_SHIM__ = true;
+(function(){
+  var P = ${JSON.stringify(prefix)};
+  var R = ${JSON.stringify(root)};
+  if (window.__PINHOLE_SHIM__) return;
+  window.__PINHOLE_SHIM__ = true;
 
   function mapUrl(u) {
     if (typeof u !== 'string') return u;
     var s = u.trim();
     if (!s) return u;
-    if (s.startsWith('//') || /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(s)) return u;
+    if (s.startsWith('//') || /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(s) || s.startsWith('#')) return u;
     if (s.startsWith('/')) {
       if (s.startsWith(P) || s === R) return u;
       return P + s.slice(1);
@@ -384,16 +443,14 @@ function buildShimScript() {
     window.fetch = function(input, init) {
       if (typeof input === 'string') {
         input = mapUrl(input);
-      }
-        else if (input instanceof URL) {
+      } else if (input instanceof URL) {
         var mapped = mapUrl(input.href);
         if (mapped !== input.href) input = new URL(mapped, location.href);
+      } else if (typeof Request !== 'undefined' && input instanceof Request) {
+        var mu = mapUrl(input.url);
+        if (mu !== input.url) input = new Request(mu, input);
       }
-        else if (typeof Request !== 'undefined' && input instanceof Request) {
-            var mu = mapUrl(input.url);
-            if (mu !== input.url) input = new Request(mu, input);
-        }
-        return origFetch.call(this, input, init);
+      return origFetch.call(this, input, init);
     };
   }
 
