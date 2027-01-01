@@ -1,15 +1,34 @@
+//const SCOPE_PATH = new URL(self.registration.scope).pathname.endsWith('/')
+//  ? new URL(self.registration.scope).pathname
+//  : new URL(self.registration.scope).pathname + '/';
+//
+//// 透明整站代理前缀，例如 "/p/" 或 "/repo/p/"
+//const PROXY_PREFIX = SCOPE_PATH + 'p/';
+//
+//function toRootPrefix() {
+//  return PROXY_PREFIX.replace(/\/$/, '');
+//}
+
 const SCOPE_PATH = new URL(self.registration.scope).pathname.endsWith('/')
   ? new URL(self.registration.scope).pathname
   : new URL(self.registration.scope).pathname + '/';
 
 // 透明整站代理前缀，例如 "/p/" 或 "/repo/p/"
-const PROXY_PREFIX = SCOPE_PATH + 'p/';
+const PROXY_PREFIX = './p/';
 
 function toRootPrefix() {
-  return PROXY_PREFIX.replace(/\/$/, '');
+  return './p';
 }
 
-
+//// web/sw.js
+//const SCOPE_PATH = new URL(self.registration.scope).pathname;
+//// 将绝对路径改为相对路径 "./p/"
+//const PROXY_PREFIX = './p/';
+//
+//function toRootPrefix() {
+//  // 相对路径下，根前缀始终是 "./p"
+//  return './p';
+//}
 
 let swPort = null;
 let nextId = 1;
