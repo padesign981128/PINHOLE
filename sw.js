@@ -1,6 +1,18 @@
+const SCOPE_PATH = new URL(self.registration.scope).pathname.endsWith('/')
+  ? new URL(self.registration.scope).pathname
+  : new URL(self.registration.scope).pathname + '/';
+
+// 透明整站代理前缀，例如 "/p/" 或 "/repo/p/"
+const PROXY_PREFIX = SCOPE_PATH + 'p/';
+
+function toRootPrefix() {
+  return PROXY_PREFIX.replace(/\/$/, '');
+}
+
 let swPort = null;
 let nextId = 1;
 const pending = new Map();
+const cookieJar = new Map(); // name -> { name, value, path, expiresAt }
 
 self.addEventListener('install', (e) => self.skipWaiting());
 self.addEventListener('activate', (e) => e.waitUntil(self.clients.claim()));
@@ -18,11 +30,40 @@ self.addEventListener('message', (e) => {
 
 self.addEventListener('fetch', (e) => {
   const url = new URL(e.request.url);
-  if (!url.pathname.includes('/proxy/')) return;
-  e.respondWith(handleProxyFetch(e.request, url));
+
+  // /p -> /p/
+  if (url.pathname === toRootPrefix()) {
+    e.respondWith(Response.redirect(PROXY_PREFIX + url.search, 302));
+    return;
+  }
+
+  // 1. 透明整站代理：/p/...
+  if (url.pathname.startsWith(PROXY_PREFIX)) {
+    e.respondWith(handleProxyFetch(e.request, url, 'p'));
+    return;
+  }
+
+  // 2. 保留旧的 /proxy/ 接口测试路由
+  if (url.pathname.includes('/proxy/')) {
+    e.respondWith(handleProxyFetch(e.request, url, 'proxy'));
+    return;
+  }
+
+  // 3. 根作用域保底：来自 /p/ iframe 的未重写根相对请求
+  if (SCOPE_PATH === '/' && e.request.referrer) {
+    try {
+      const refUrl = new URL(e.request.referrer);
+      if (refUrl.origin === url.origin && refUrl.pathname.startsWith(PROXY_PREFIX)) {
+        const p = url.pathname;
+        if (p !== '/sw.js' && p !== '/index.html' && p !== '/' && !p.startsWith(PROXY_PREFIX)) {
+          e.respondWith(handleProxyFetch(e.request, url, 'fallback'));
+        }
+      }
+    } catch (_) {}
+  }
 });
 
-async function handleProxyFetch(request, url) {
+async function handleProxyFetch(request, url, mode) {
   if (!swPort) {
     return new Response('bridge not ready', { status: 503 });
   }
@@ -30,16 +71,24 @@ async function handleProxyFetch(request, url) {
   const id = nextId++;
   if (nextId > 0xffffffff) nextId = 1;
 
-  const marker = '/proxy/';
-  const idx = url.pathname.indexOf(marker);
-  const subPath = url.pathname.slice(idx + marker.length);
-  const targetPath = '/' + subPath + url.search;
+  let internalPath;
+  if (mode === 'p') {
+    const sub = url.pathname.slice(PROXY_PREFIX.length);
+    internalPath = '/' + sub + url.search;
+  } else if (mode === 'proxy') {
+    const marker = '/proxy/';
+    const idx = url.pathname.indexOf(marker);
+    const sub = url.pathname.slice(idx + marker.length);
+    internalPath = '/' + sub + url.search;
+  } else {
+    internalPath = url.pathname + url.search;
+  }
 
-  // 先注册 pending，避免响应先于注册返回
   const responsePromise = new Promise((resolve) => {
     pending.set(id, {
       resolve,
       meta: null,
+      headersObj: {},
       chunks: [],
     });
   });
@@ -54,15 +103,25 @@ async function handleProxyFetch(request, url) {
   }
 
   const headers = {};
+  let browserCookie = null;
   for (const [k, v] of request.headers.entries()) {
+    if (k.toLowerCase() === 'cookie') {
+      browserCookie = v;
+      continue;
+    }
     headers[k] = v;
+  }
+
+  const mergedCookie = mergeCookieHeader(browserCookie, internalPath);
+  if (mergedCookie) {
+    headers['cookie'] = mergedCookie;
   }
 
   swPort.postMessage({
     type: 'SEND',
     data: encodeFrame(0x01, id, {
       method: request.method,
-      path: targetPath,
+      path: internalPath,
       headers,
     }, null),
   });
@@ -97,10 +156,15 @@ function handleFrame(buf) {
 
   if (typ === 0x04) {
     ctx.meta = header;
+    if (header && Array.isArray(header.setCookies)) {
+      updateCookieJar(header.setCookies);
+    }
+    ctx.headersObj = header && header.headers ? header.headers : {};
   } else if (typ === 0x05) {
     ctx.chunks.push(body);
   } else if (typ === 0x06) {
     pending.delete(id);
+
     const total = ctx.chunks.reduce((a, b) => a + b.length, 0);
     const merged = new Uint8Array(total);
     let off = 0;
@@ -110,14 +174,39 @@ function handleFrame(buf) {
     }
 
     const status = (ctx.meta && ctx.meta.status) || 200;
+    const rawHeaders = ctx.headersObj || {};
     const responseHeaders = new Headers();
-    const rawHeaders = (ctx.meta && ctx.meta.headers) || {};
+
     for (const [k, v] of Object.entries(rawHeaders)) {
-      try { responseHeaders.set(k, v); } catch (_) {}
+      const lk = k.toLowerCase();
+      if (lk === 'content-length' || lk === 'content-encoding' ||
+          lk === 'transfer-encoding' || lk === 'connection' ||
+          lk === 'set-cookie') {
+        continue;
+      }
+      const outVal = lk === 'location' ? rewriteLocation(v) : v;
+      try { responseHeaders.set(k, outVal); } catch (_) {}
     }
 
     const nullBodyStatus = [101, 204, 205, 304].includes(status);
-    ctx.resolve(new Response(nullBodyStatus ? null : merged, {
+    let finalBody = merged;
+    const contentType = getHeaderCI(rawHeaders, 'content-type').toLowerCase();
+
+    if (!nullBodyStatus && merged.length > 0) {
+      if (contentType.includes('text/html')) {
+        const text = new TextDecoder('utf-8').decode(merged);
+        const rewritten = rewriteHtml(text);
+        finalBody = new TextEncoder().encode(rewritten);
+        responseHeaders.set('content-type', 'text/html; charset=utf-8');
+      } else if (contentType.includes('text/css')) {
+        const text = new TextDecoder('utf-8').decode(merged);
+        const rewritten = rewriteCss(text);
+        finalBody = new TextEncoder().encode(rewritten);
+        responseHeaders.set('content-type', 'text/css; charset=utf-8');
+      }
+    }
+
+    ctx.resolve(new Response(nullBodyStatus ? null : finalBody, {
       status,
       headers: responseHeaders,
     }));
@@ -129,6 +218,283 @@ function handleFrame(buf) {
     }));
   }
 }
+
+function getHeaderCI(obj, name) {
+  const target = name.toLowerCase();
+  for (const k of Object.keys(obj || {})) {
+    if (k.toLowerCase() === target) return obj[k];
+  }
+  return '';
+}
+
+function rewriteLocation(loc) {
+  if (!loc) return loc;
+  if (loc.startsWith('//')) return loc;
+
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(loc)) {
+    try {
+      const u = new URL(loc);
+      if (u.origin === self.location.origin) {
+        loc = u.pathname + u.search + u.hash;
+      } else {
+        return loc;
+      }
+    } catch (_) {
+      return loc;
+    }
+  }
+
+  if (loc.startsWith('/')) {
+    if (loc.startsWith(PROXY_PREFIX)) return loc;
+    return PROXY_PREFIX + loc.slice(1);
+  }
+  return loc;
+}
+
+function rewriteCss(css) {
+  const root = toRootPrefix();
+  return css
+    .replace(/url\(\s*(["']?)\x2f(?!\x2f)/gi, (_, q) => `url(${q}${root}/`)
+    .replace(/@import\s+(["'])\x2f(?!\x2f)/gi, (_, q) => `@import ${q}${root}/`);
+}
+
+function rewriteHtml(html) {
+  if (!html) return html;
+  if (html.includes('data-pinhole-shim="1"')) return html;
+
+  const root = toRootPrefix();
+  let out = html;
+
+  // 仅当原页面本来就有 <base href="/..."> 时才改写它，不凭空注入 <base>
+  out = out.replace(
+    /<base\b[^>]*href\s*=\s*(["'])\x2f(?!\x2f)([^"']*)\1[^>]*>/gi,
+    (match, quote, rest) => {
+      if (rest === root.slice(1) || rest.startsWith(root.slice(1) + '/')) return match;
+      return match.replace(
+        /href\s*=\s*(["'])\x2f(?!\x2f)([^"']*)\1/i,
+        `href=${quote}${root}/${rest}${quote}`
+      );
+    }
+  );
+
+  // 根相对属性：href="/..." / src="/..." / action="/..."
+  out = out.replace(
+    /\b(href|src|action|poster|formaction|data)\s*=\s*(["'])\x2f(?!\x2f)([^"']*)\2/gi,
+    (match, attr, quote, rest) => {
+      if (rest === root.slice(1) || rest.startsWith(root.slice(1) + '/')) return match;
+      return `${attr}=${quote}${root}/${rest}${quote}`;
+    }
+  );
+
+  // 无引号属性
+  out = out.replace(
+    /\b(href|src|action)\s*=\x2f(?!\x2f)([^\s>]+)/gi,
+    (match, attr, rest) => {
+      if (rest === root.slice(1) || rest.startsWith(root.slice(1) + '/')) return match;
+      return `${attr}=${root}/${rest}`;
+    }
+  );
+
+  // srcset
+  out = out.replace(
+    /\bsrcset\s*=\s*(["'])([^"']+)\1/gi,
+    (match, quote, val) => {
+      const rewritten = val.replace(
+        /(^|,\s*)\x2f(?!\x2f)([^\s,]+)/g,
+        (m2, pre, rest) => {
+          if (rest === root.slice(1) || rest.startsWith(root.slice(1) + '/')) return m2;
+          return `${pre}${root}/${rest}`;
+        }
+      );
+      return `srcset=${quote}${rewritten}${quote}`;
+    }
+  );
+
+  // 内联样式/样式块中的 url(/...)
+  out = out.replace(/url\(\s*(["']?)\x2f(?!\x2f)/gi, (_, q) => `url(${q}${root}/`);
+
+  const shim = buildShimScript();
+
+  if (/<head[^>]*>/i.test(out)) {
+    out = out.replace(/<head[^>]*>/i, (m) => `${m}\n${shim}\n`);
+  } else {
+    out = shim + out;
+  }
+  return out;
+}
+
+function buildShimScript() {
+  const prefix = PROXY_PREFIX;
+  const root = toRootPrefix();
+  return `<script data-pinhole-shim="1">
+(function(){
+  var P = ${JSON.stringify(prefix)};
+  var R = ${JSON.stringify(root)};
+  if (window.__PINHOLE_SHIM__) return;
+  window.__PINHOLE_SHIM__ = true;
+
+  function mapUrl(u) {
+    if (typeof u !== 'string') return u;
+    var s = u.trim();
+    if (!s) return u;
+    if (s.startsWith('//') || /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(s)) return u;
+    if (s.startsWith('/')) {
+      if (s.startsWith(P) || s === R) return u;
+      return P + s.slice(1);
+    }
+    return u;
+  }
+
+  var origFetch = window.fetch;
+  if (origFetch) {
+    window.fetch = function(input, init) {
+      if (typeof input === 'string') {
+        input = mapUrl(input);
+      } else if (input instanceof URL) {
+        var mapped = mapUrl(input.href);
+        if (mapped !== input.href) input = new URL(mapped, location.href);
+      } else if (typeof Request !== 'undefined' && input instanceof Request) {
+        var mu = mapUrl(input.url);
+        if (mu !== input.url) input = new Request(mu, input);
+      }
+      return origFetch.call(this, input, init);
+    };
+  }
+
+  var origOpen = XMLHttpRequest.prototype.open;
+  XMLHttpRequest.prototype.open = function(method, url) {
+    var args = Array.prototype.slice.call(arguments);
+    args[1] = mapUrl(String(url));
+    return origOpen.apply(this, args);
+  };
+
+  ['pushState', 'replaceState'].forEach(function(fn) {
+    var orig = history[fn];
+    history[fn] = function(state, title, url) {
+      if (typeof url === 'string') url = mapUrl(url);
+      return orig.call(history, state, title, url);
+    };
+  });
+
+  var origOpenWin = window.open;
+  window.open = function(url) {
+    var args = Array.prototype.slice.call(arguments);
+    if (typeof url === 'string') args[0] = mapUrl(url);
+    return origOpenWin.apply(this, args);
+  };
+
+  try {
+    var origAssign = location.assign.bind(location);
+    var origReplace = location.replace.bind(location);
+    location.assign = function(u) { return origAssign(mapUrl(String(u))); };
+    location.replace = function(u) { return origReplace(mapUrl(String(u))); };
+  } catch (_) {}
+
+  document.addEventListener('click', function(e) {
+    var a = e.target && e.target.closest && e.target.closest('a[href]');
+    if (!a) return;
+    var raw = a.getAttribute('href');
+    if (raw && raw.startsWith('/') && !raw.startsWith('//') && !raw.startsWith(P)) {
+      a.setAttribute('href', P + raw.slice(1));
+    }
+  }, true);
+
+  document.addEventListener('submit', function(e) {
+    var form = e.target;
+    if (form && form.getAttribute) {
+      var act = form.getAttribute('action');
+      if (act && act.startsWith('/') && !act.startsWith('//') && !act.startsWith(P)) {
+        form.setAttribute('action', P + act.slice(1));
+      }
+    }
+  }, true);
+})();
+</script>`;
+}
+
+// ===== Cookie Jar =====
+
+function parseSetCookie(line) {
+  if (!line) return null;
+  const parts = line.split(';').map(s => s.trim());
+  if (!parts.length) return null;
+  const eq = parts[0].indexOf('=');
+  if (eq <= 0) return null;
+
+  const name = parts[0].slice(0, eq).trim();
+  const value = parts[0].slice(eq + 1).trim();
+  let path = '/';
+  let expiresAt = null;
+  let maxAge = null;
+
+  for (let i = 1; i < parts.length; i++) {
+    const p = parts[i];
+    const idx = p.indexOf('=');
+    const k = (idx >= 0 ? p.slice(0, idx) : p).trim().toLowerCase();
+    const v = idx >= 0 ? p.slice(idx + 1).trim() : '';
+    if (k === 'path' && v) path = v;
+    else if (k === 'max-age') {
+      const n = parseInt(v, 10);
+      if (!isNaN(n)) maxAge = n;
+    } else if (k === 'expires' && v) {
+      const t = Date.parse(v);
+      if (!isNaN(t)) expiresAt = t;
+    }
+  }
+
+  if (maxAge !== null) {
+    expiresAt = maxAge <= 0 ? 0 : Date.now() + maxAge * 1000;
+  }
+  return { name, value, path, expiresAt };
+}
+
+function updateCookieJar(setCookies) {
+  const now = Date.now();
+  for (const line of setCookies) {
+    const c = parseSetCookie(line);
+    if (!c) continue;
+    if (c.expiresAt !== null && c.expiresAt <= now) {
+      cookieJar.delete(c.name);
+    } else {
+      cookieJar.set(c.name, c);
+    }
+  }
+}
+
+function pathMatches(requestPath, cookiePath) {
+  if (!cookiePath || cookiePath === '/') return true;
+  return requestPath === cookiePath ||
+    requestPath.startsWith(cookiePath.endsWith('/') ? cookiePath : cookiePath + '/');
+}
+
+function mergeCookieHeader(existingHeader, internalPath) {
+  const now = Date.now();
+  const map = new Map();
+
+  if (existingHeader) {
+    existingHeader.split(';').forEach(pair => {
+      const idx = pair.indexOf('=');
+      if (idx > 0) {
+        map.set(pair.slice(0, idx).trim(), pair.slice(idx + 1).trim());
+      }
+    });
+  }
+
+  for (const [name, c] of cookieJar.entries()) {
+    if (c.expiresAt !== null && c.expiresAt <= now) {
+      cookieJar.delete(name);
+      continue;
+    }
+    if (pathMatches(internalPath, c.path)) {
+      map.set(name, c.value);
+    }
+  }
+
+  if (map.size === 0) return null;
+  return Array.from(map.entries()).map(([k, v]) => `${k}=${v}`).join('; ');
+}
+
+// ===== Frame encode/decode =====
 
 function encodeFrame(typ, id, header, body) {
   const hb = header ? new TextEncoder().encode(JSON.stringify(header)) : null;
@@ -159,7 +525,7 @@ function decodeFrame(buf) {
   const view = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
   const typ = view.getUint8(0);
   const id = view.getUint32(1, false);
-  let rest = u8.slice(5);
+  const rest = u8.slice(5);
   let header = null;
   let body = rest;
 

@@ -13,10 +13,18 @@
       border-radius: 6px;
       white-space: pre-wrap;
       word-break: break-all;
-      max-height: 60vh;
+      max-height: 30vh;
       overflow: auto;
     }
     #status { margin: 12px 0; font-weight: bold; }
+    #siteFrame {
+      width: 100%;
+      height: 420px;
+      border: 1px solid #ccc;
+      border-radius: 6px;
+      margin-top: 12px;
+      background: #fff;
+    }
   </style>
 </head>
 <body>
@@ -26,9 +34,11 @@
     <button id="testBtn" disabled>GET /proxy/</button>
     <button id="postBtn" disabled>POST /proxy/demo</button>
     <button id="concurrentBtn" disabled>并发 3 请求</button>
+    <button id="openSiteBtn" disabled>打开透明整站 /p/mock/index.html</button>
   </div>
   <div id="status">未连接</div>
   <pre id="output"></pre>
+  <iframe id="siteFrame" title="透明代理站点"></iframe>
 
   <script src="https://unpkg.com/mqtt/dist/mqtt.min.js"></script>
   <script>
@@ -40,8 +50,10 @@
     const testBtn = document.getElementById('testBtn');
     const postBtn = document.getElementById('postBtn');
     const concurrentBtn = document.getElementById('concurrentBtn');
+    const openSiteBtn = document.getElementById('openSiteBtn');
     const statusEl = document.getElementById('status');
     const outputEl = document.getElementById('output');
+    const siteFrame = document.getElementById('siteFrame');
 
     let mqttClient = null;
     let pc = null;
@@ -80,6 +92,11 @@
       if (!navigator.serviceWorker.controller) {
         throw new Error('Service Worker 尚未控制当前页面');
       }
+
+      if (bridgePort) {
+        try { bridgePort.close(); } catch (_) {}
+      }
+
       const mc = new MessageChannel();
       bridgePort = mc.port1;
 
@@ -94,6 +111,13 @@
         [mc.port2]
       );
       await new Promise((r) => setTimeout(r, 50));
+    }
+
+    function setTunnelButtons(enabled) {
+      testBtn.disabled = !enabled;
+      postBtn.disabled = !enabled;
+      concurrentBtn.disabled = !enabled;
+      openSiteBtn.disabled = !enabled;
     }
 
     function createPeerConnection() {
@@ -132,9 +156,7 @@
         try {
           await setupBridge();
           setStatus('隧道已建立');
-          testBtn.disabled = false;
-          postBtn.disabled = false;
-          concurrentBtn.disabled = false;
+          setTunnelButtons(true);
         } catch (err) {
           console.error(err);
           setStatus('桥接失败: ' + err.message);
@@ -143,9 +165,7 @@
 
       dc.onclose = () => {
         setStatus('隧道已关闭');
-        testBtn.disabled = true;
-        postBtn.disabled = true;
-        concurrentBtn.disabled = true;
+        setTunnelButtons(false);
       };
 
       dc.onmessage = (event) => {
@@ -188,9 +208,7 @@
 
     async function connect() {
       connectBtn.disabled = true;
-      testBtn.disabled = true;
-      postBtn.disabled = true;
-      concurrentBtn.disabled = true;
+      setTunnelButtons(false);
       outputEl.textContent = '';
 
       candidateQueue.length = 0;
@@ -278,10 +296,29 @@
       }
     }
 
+    function openSite() {
+      siteFrame.src = './p/mock/index.html?t=' + Date.now();
+    }
+
     connectBtn.addEventListener('click', connect);
     testBtn.addEventListener('click', testGet);
     postBtn.addEventListener('click', testPost);
     concurrentBtn.addEventListener('click', testConcurrent);
+    openSiteBtn.addEventListener('click', openSite);
+
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.addEventListener('controllerchange', async () => {
+        console.log('[SW] controllerchange');
+        if (dc && dc.readyState === 'open') {
+          try {
+            await setupBridge();
+            setStatus('隧道已建立（SW 已重新绑定）');
+          } catch (err) {
+            console.error('重新绑定 SW 失败:', err);
+          }
+        }
+      });
+    }
   </script>
 </body>
 </html>
