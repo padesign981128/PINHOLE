@@ -67,18 +67,26 @@
     let sendQueue = [];
     let pumping = false;
 
-    // ===== 重连状态机 =====
+    // ===== 重连与应答超时状态 =====
     let reconnectAttempt = 0;
     let reconnectTimer = null;
     let disconnectTimer = null;
+    let answerTimer = null;
     let isConnecting = false;
-    let connectionGen = 0; // 每次新建连接递增，用来忽略旧连接事件
+    let connectionGen = 0;
     const MAX_RECONNECT_DELAY = 30000;
     const DISCONNECT_GRACE_MS = 10000;
 
     function setStatus(text) {
       statusEl.textContent = text;
       console.log('[status]', text);
+    }
+
+    function clearAnswerTimer() {
+      if (answerTimer) {
+        clearTimeout(answerTimer);
+        answerTimer = null;
+      }
     }
 
     function clearReconnectTimers() {
@@ -90,6 +98,7 @@
         clearTimeout(disconnectTimer);
         disconnectTimer = null;
       }
+      clearAnswerTimer();
     }
 
     function scheduleReconnect(reason) {
@@ -98,6 +107,7 @@
         clearTimeout(disconnectTimer);
         disconnectTimer = null;
       }
+      clearAnswerTimer();
 
       const delay = Math.min(
         1000 * Math.pow(2, reconnectAttempt),
@@ -217,7 +227,7 @@
       if (!mqttClient || !mqttClient.connected || !signalTopic) return;
       try {
         const data = await sealSignal('browser', payload);
-        mqttClient.publish(signalTopic, data);
+        mqttClient.publish(signalTopic, data, { qos: 1 });
       } catch (err) {
         console.warn('publishSignal err', err);
       }
@@ -299,6 +309,7 @@
 
     // ===== 清理旧连接 =====
     function disposeCurrentConnection() {
+      clearAnswerTimer();
       if (disconnectTimer) {
         clearTimeout(disconnectTimer);
         disconnectTimer = null;
@@ -350,14 +361,7 @@
 
         if (st === 'connected' || st === 'completed') {
           reconnectAttempt = 0;
-          if (disconnectTimer) {
-            clearTimeout(disconnectTimer);
-            disconnectTimer = null;
-          }
-          if (reconnectTimer) {
-            clearTimeout(reconnectTimer);
-            reconnectTimer = null;
-          }
+          clearReconnectTimers();
         } else if (st === 'disconnected') {
           setStatus('连接抖动，等待恢复...');
           if (disconnectTimer) clearTimeout(disconnectTimer);
@@ -434,6 +438,40 @@
       await publishSignal({ type: 'offer', sdp: offer.sdp });
     }
 
+    function startAnswerWatchdog(gen) {
+      clearAnswerTimer();
+      let tries = 0;
+
+      const arm = () => {
+        answerTimer = setTimeout(async () => {
+          if (gen !== connectionGen) return;
+          if (dc && dc.readyState === 'open') return;
+          if (pc && (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed')) return;
+
+          tries++;
+          if (tries > 3) {
+            console.warn('[signal] Offer 重发 3 次仍无应答');
+            scheduleReconnect('Agent 应答超时');
+            return;
+          }
+
+          console.warn(`[signal] 等待应答超时，重发 Offer (${tries}/3)`);
+          try {
+            if (pc && pc.localDescription) {
+              await publishSignal({ type: 'offer', sdp: pc.localDescription.sdp });
+            } else {
+              await startWebRTC(gen);
+            }
+          } catch (err) {
+            console.warn('重发 Offer 失败', err);
+          }
+          arm();
+        }, 6000);
+      };
+
+      arm();
+    }
+
     async function handleMqttMessage(payload, gen) {
       const text = typeof payload === 'string'
         ? payload
@@ -446,6 +484,7 @@
       if (!msg || typeof msg !== 'object') return;
 
       if (msg.type === 'answer') {
+        clearAnswerTimer();
         if (!pc || pc.signalingState === 'stable') return;
         await pc.setRemoteDescription(
           new RTCSessionDescription({ type: 'answer', sdp: msg.sdp })
@@ -465,7 +504,7 @@
       }
     }
 
-    // ===== 建立连接（支持手动/自动重连） =====
+    // ===== 建立连接 =====
     async function connect(options = {}) {
       if (isConnecting) return;
 
@@ -505,7 +544,10 @@
 
         setStatus('连接 MQTT...');
         const client = mqtt.connect('wss://broker.emqx.io:8084/mqtt', {
-          clientId: 'browser-' + Math.random().toString(16).slice(2, 10)
+          clientId: 'browser-' + Math.random().toString(16).slice(2, 10),
+          keepalive: 15,
+          reconnectPeriod: 0,
+          clean: true
         });
         mqttClient = client;
 
@@ -514,13 +556,25 @@
           client.once('connect', () => { clearTimeout(timer); resolve(); });
           client.once('error', (err) => { clearTimeout(timer); reject(err); });
         });
+
         if (gen !== connectionGen) {
           try { client.end(true); } catch (_) {}
           return;
         }
 
         console.log('[MQTT] connected, topic =', signalTopic);
-        client.subscribe(signalTopic, { qos: 0 });
+
+        await new Promise((resolve, reject) => {
+          const timer = setTimeout(() => reject(new Error('MQTT 订阅超时')), 8000);
+          client.subscribe(signalTopic, { qos: 1 }, (err) => {
+            clearTimeout(timer);
+            if (err) reject(err);
+            else resolve();
+          });
+        });
+
+        if (gen !== connectionGen) return;
+
         client.on('message', (_, payload) => {
           handleMqttMessage(payload, gen).catch((err) => console.warn('signal err', err));
         });
@@ -529,6 +583,7 @@
         await startWebRTC(gen);
         if (gen !== connectionGen) return;
         setStatus('等待 Agent 应答...');
+        startAnswerWatchdog(gen);
       } catch (err) {
         if (gen !== connectionGen) return;
         console.error(err);
