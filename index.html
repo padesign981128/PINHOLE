@@ -1,0 +1,739 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Pinhole Mini</title>
+  <style>
+    body { font-family: system-ui, sans-serif; padding: 16px; }
+    button { margin-right: 8px; margin-bottom: 6px; padding: 6px 12px; }
+    input[type="number"] { width: 120px; padding: 4px 6px; margin-right: 6px; }
+    pre {
+      background: #f4f4f4;
+      padding: 12px;
+      border-radius: 6px;
+      white-space: pre-wrap;
+      word-break: break-all;
+      max-height: 30vh;
+      overflow: auto;
+    }
+    #status { margin: 12px 0; font-weight: bold; }
+    #siteFrame {
+      width: 100%;
+      height: 440px;
+      border: 1px solid #ccc;
+      border-radius: 6px;
+      margin-top: 12px;
+      background: #fff;
+    }
+  </style>
+</head>
+<body>
+  <h3>Pinhole Mini</h3>
+  <div>
+    <button id="connectBtn">连接</button>
+    <button id="testBtn" disabled>GET /proxy/</button>
+    <button id="postBtn" disabled>POST /proxy/demo</button>
+    <button id="concurrentBtn" disabled>并发 3 请求</button>
+    <button id="openSiteBtn" disabled>打开透明整站 /p/mock/index.html</button>
+  </div>
+  <div style="margin-top: 8px;">
+    <label>目标端口（留空走 Agent 默认 LOCAL_TARGET）：</label>
+    <input id="portInput" type="number" min="1" max="65535" placeholder="例如 9000">
+    <button id="openPortBtn" disabled>打开指定端口 /p/端口/mock/index.html</button>
+    <button id="testPortDemoBtn" disabled>POST /p/端口/demo</button>
+  </div>
+  <div id="status">未连接</div>
+  <pre id="output"></pre>
+  <iframe id="siteFrame" title="透明代理站点"></iframe>
+
+  <script src="https://unpkg.com/mqtt/dist/mqtt.min.js"></script>
+  <script>
+    const SECRET = new URLSearchParams(location.search).get('secret') || 'abc123';
+    const PROXY_URL = './proxy/';
+
+    const connectBtn = document.getElementById('connectBtn');
+    const testBtn = document.getElementById('testBtn');
+    const postBtn = document.getElementById('postBtn');
+    const concurrentBtn = document.getElementById('concurrentBtn');
+    const openSiteBtn = document.getElementById('openSiteBtn');
+    const openPortBtn = document.getElementById('openPortBtn');
+    const testPortDemoBtn = document.getElementById('testPortDemoBtn');
+    const portInput = document.getElementById('portInput');
+    const statusEl = document.getElementById('status');
+    const outputEl = document.getElementById('output');
+    const siteFrame = document.getElementById('siteFrame');
+
+    let mqttClient = null;
+    let pc = null;
+    let dc = null;
+    let bridgePort = null;
+    let swRegistered = false;
+
+    let signalTopic = null;
+    let signalKey = null;
+
+    const candidateQueue = [];
+    let sendQueue = [];
+    let pumping = false;
+
+    let reconnectAttempt = 0;
+    let reconnectTimer = null;
+    let disconnectTimer = null;
+    let answerTimer = null;
+    let isConnecting = false;
+    let connectionGen = 0;
+    const MAX_RECONNECT_DELAY = 30000;
+    const DISCONNECT_GRACE_MS = 10000;
+
+    function setStatus(text) {
+      statusEl.textContent = text;
+      console.log('[status]', text);
+    }
+
+    function clearAnswerTimer() {
+      if (answerTimer) {
+        clearTimeout(answerTimer);
+        answerTimer = null;
+      }
+    }
+
+    function clearReconnectTimers() {
+      if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      if (disconnectTimer) {
+        clearTimeout(disconnectTimer);
+        disconnectTimer = null;
+      }
+      clearAnswerTimer();
+    }
+
+    function scheduleReconnect(reason) {
+      if (reconnectTimer) return;
+      if (disconnectTimer) {
+        clearTimeout(disconnectTimer);
+        disconnectTimer = null;
+      }
+      clearAnswerTimer();
+
+      const delay = Math.min(
+        1000 * Math.pow(2, reconnectAttempt),
+        MAX_RECONNECT_DELAY
+      );
+      reconnectAttempt++;
+      connectBtn.disabled = false;
+      setStatus(`${reason || '连接断开'}，${Math.max(1, Math.round(delay / 1000))} 秒后重试（第 ${reconnectAttempt} 次）`);
+
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+        connect({ isAutoReconnect: true }).catch(console.error);
+      }, delay);
+    }
+
+    function bufToHex(buf) {
+      return Array.from(new Uint8Array(buf))
+        .map(b => b.toString(16).padStart(2, '0'))
+        .join('');
+    }
+
+    function b64Encode(u8) {
+      let bin = '';
+      for (let i = 0; i < u8.length; i++) bin += String.fromCharCode(u8[i]);
+      return btoa(bin);
+    }
+
+    function b64Decode(str) {
+      const bin = atob(str);
+      const u8 = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+      return u8;
+    }
+
+    async function deriveSignalMaterial(secret) {
+      const enc = new TextEncoder();
+      const topicHash = await crypto.subtle.digest('SHA-256', enc.encode(secret + ':topic'));
+      const keyHash = await crypto.subtle.digest('SHA-256', enc.encode(secret + ':signal-key'));
+      const topic = 'pinhole/v2/' + bufToHex(topicHash).slice(0, 64);
+      const key = await crypto.subtle.importKey(
+        'raw',
+        keyHash,
+        { name: 'AES-GCM' },
+        false,
+        ['encrypt', 'decrypt']
+      );
+      return { topic, key };
+    }
+
+    async function sealSignal(role, payload) {
+      const inner = {
+        v: 2,
+        role,
+        ts: Date.now(),
+        payload,
+      };
+      const plain = new TextEncoder().encode(JSON.stringify(inner));
+      const nonce = crypto.getRandomValues(new Uint8Array(12));
+      const ctBuf = await crypto.subtle.encrypt(
+        { name: 'AES-GCM', iv: nonce },
+        signalKey,
+        plain
+      );
+      const outer = {
+        nonce: b64Encode(nonce),
+        ct: b64Encode(new Uint8Array(ctBuf)),
+      };
+      return JSON.stringify(outer);
+    }
+
+    async function openSignal(data) {
+      let outer;
+      try {
+        outer = JSON.parse(data);
+      } catch (_) {
+        return null;
+      }
+      if (!outer || typeof outer.nonce !== 'string' || typeof outer.ct !== 'string') {
+        return null;
+      }
+
+      let nonce, ct;
+      try {
+        nonce = b64Decode(outer.nonce);
+        ct = b64Decode(outer.ct);
+      } catch (_) {
+        return null;
+      }
+
+      let plainBuf;
+      try {
+        plainBuf = await crypto.subtle.decrypt(
+          { name: 'AES-GCM', iv: nonce },
+          signalKey,
+          ct
+        );
+      } catch (_) {
+        return null;
+      }
+
+      let env;
+      try {
+        env = JSON.parse(new TextDecoder().decode(plainBuf));
+      } catch (_) {
+        return null;
+      }
+
+      if (!env || env.v !== 2 || env.role !== 'agent') return null;
+      if (typeof env.ts !== 'number' || Math.abs(Date.now() - env.ts) > 120000) {
+        return null;
+      }
+      return env;
+    }
+
+    async function publishSignal(payload) {
+      if (!mqttClient || !mqttClient.connected || !signalTopic) return;
+      try {
+        const data = await sealSignal('browser', payload);
+        mqttClient.publish(signalTopic, data, { qos: 1 });
+      } catch (err) {
+        console.warn('publishSignal err', err);
+      }
+    }
+
+    async function pumpSend() {
+      if (pumping) return;
+      pumping = true;
+      try {
+        while (sendQueue.length > 0 && dc && dc.readyState === 'open') {
+          if (dc.bufferedAmount > 256 * 1024) {
+            await new Promise((r) => setTimeout(r, 15));
+            continue;
+          }
+          const data = sendQueue.shift();
+          try { dc.send(data); } catch (e) { console.error('dc.send err', e); }
+        }
+      } finally {
+        pumping = false;
+      }
+    }
+
+    async function ensureServiceWorker() {
+      if (!('serviceWorker' in navigator)) {
+        throw new Error('当前浏览器不支持 Service Worker');
+      }
+      if (!swRegistered) {
+        await navigator.serviceWorker.register('./sw.js');
+        swRegistered = true;
+      }
+      await navigator.serviceWorker.ready;
+
+      if (!navigator.serviceWorker.controller) {
+        await new Promise((resolve) => {
+          const handler = () => {
+            navigator.serviceWorker.removeEventListener('controllerchange', handler);
+            resolve();
+          };
+          navigator.serviceWorker.addEventListener('controllerchange', handler);
+        });
+      }
+    }
+
+    async function setupBridge() {
+      if (!navigator.serviceWorker.controller) {
+        throw new Error('Service Worker 尚未控制当前页面');
+      }
+
+      if (bridgePort) {
+        try { bridgePort.close(); } catch (_) {}
+      }
+
+      const mc = new MessageChannel();
+      bridgePort = mc.port1;
+
+      bridgePort.onmessage = (event) => {
+        if (event.data && event.data.type === 'SEND') {
+          sendQueue.push(event.data.data);
+          pumpSend();
+        }
+      };
+
+      navigator.serviceWorker.controller.postMessage(
+        { type: 'INIT_PORT' },
+        [mc.port2]
+      );
+
+      await new Promise((r) => setTimeout(r, 50));
+    }
+
+    function setTunnelButtons(enabled) {
+      testBtn.disabled = !enabled;
+      postBtn.disabled = !enabled;
+      concurrentBtn.disabled = !enabled;
+      openSiteBtn.disabled = !enabled;
+      openPortBtn.disabled = !enabled;
+      testPortDemoBtn.disabled = !enabled;
+    }
+
+    function disposeCurrentConnection() {
+      clearAnswerTimer();
+      if (disconnectTimer) {
+        clearTimeout(disconnectTimer);
+        disconnectTimer = null;
+      }
+      if (dc) {
+        try {
+          dc.onopen = null;
+          dc.onclose = null;
+          dc.onmessage = null;
+          dc.onerror = null;
+        } catch (_) {}
+      }
+      if (pc) {
+        try {
+          pc.onicecandidate = null;
+          pc.oniceconnectionstatechange = null;
+          pc.onconnectionstatechange = null;
+        } catch (_) {}
+        try { pc.close(); } catch (_) {}
+      }
+      dc = null;
+      pc = null;
+      sendQueue = [];
+    }
+
+    function createPeerConnection(gen) {
+      pc = new RTCPeerConnection({
+        iceServers: [
+          { urls: 'stun:stun.l.google.com:19302' },
+          { urls: 'stun:stun.cloudflare.com:3478' }
+        ]
+      });
+
+      pc.onicecandidate = (event) => {
+        if (gen !== connectionGen) return;
+        if (event.candidate) {
+          publishSignal({
+            type: 'candidate',
+            candidate: event.candidate.toJSON()
+          }).catch(console.error);
+        }
+      };
+
+      pc.oniceconnectionstatechange = () => {
+        if (gen !== connectionGen) return;
+        const st = pc.iceConnectionState;
+        console.log('[ICE]', st);
+
+        if (st === 'connected' || st === 'completed') {
+          reconnectAttempt = 0;
+          clearReconnectTimers();
+        } else if (st === 'disconnected') {
+          setStatus('连接抖动，等待恢复...');
+          if (disconnectTimer) clearTimeout(disconnectTimer);
+          disconnectTimer = setTimeout(() => {
+            disconnectTimer = null;
+            if (gen !== connectionGen) return;
+            if (pc && pc.iceConnectionState === 'disconnected') {
+              publishSignal({ type: 'ice-failed' }).catch(() => {});
+              scheduleReconnect('连接恢复超时');
+            }
+          }, DISCONNECT_GRACE_MS);
+        } else if (st === 'failed') {
+          setStatus('连接失败（NAT 穿透失败）');
+          publishSignal({ type: 'ice-failed' }).catch(() => {});
+          scheduleReconnect('ICE 连接失败');
+        }
+      };
+
+      pc.onconnectionstatechange = () => {
+        if (gen !== connectionGen) return;
+        console.log('[PC]', pc.connectionState);
+        if (pc.connectionState === 'failed') {
+          publishSignal({ type: 'ice-failed' }).catch(() => {});
+          scheduleReconnect('PeerConnection 失败');
+        }
+      };
+
+      dc = pc.createDataChannel('http');
+      dc.binaryType = 'arraybuffer';
+
+      dc.onopen = async () => {
+        if (gen !== connectionGen) return;
+        console.log('[DC] open');
+        reconnectAttempt = 0;
+        clearReconnectTimers();
+        sendQueue = [];
+        try {
+          await setupBridge();
+          setStatus('隧道已建立');
+          setTunnelButtons(true);
+        } catch (err) {
+          console.error(err);
+          setStatus('桥接失败: ' + err.message);
+        }
+      };
+
+      dc.onclose = () => {
+        if (gen !== connectionGen) return;
+        console.log('[DC] closed');
+        sendQueue = [];
+        setStatus('隧道已关闭');
+        setTunnelButtons(false);
+        scheduleReconnect('DataChannel 关闭');
+      };
+
+      dc.onerror = (err) => {
+        if (gen !== connectionGen) return;
+        console.error('[DC] error', err);
+      };
+
+      dc.onmessage = (event) => {
+        if (gen !== connectionGen) return;
+        if (bridgePort) {
+          bridgePort.postMessage({ type: 'RECV', data: event.data });
+        }
+      };
+    }
+
+    async function startWebRTC(gen) {
+      createPeerConnection(gen);
+      const offer = await pc.createOffer();
+      if (gen !== connectionGen) return;
+      await pc.setLocalDescription(offer);
+      await publishSignal({ type: 'offer', sdp: offer.sdp });
+    }
+
+    function startAnswerWatchdog(gen) {
+      clearAnswerTimer();
+      let tries = 0;
+
+      const arm = () => {
+        answerTimer = setTimeout(async () => {
+          if (gen !== connectionGen) return;
+          if (dc && dc.readyState === 'open') return;
+          if (pc && (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed')) return;
+
+          tries++;
+          if (tries > 3) {
+            console.warn('[signal] Offer 重发 3 次仍无应答');
+            scheduleReconnect('Agent 应答超时');
+            return;
+          }
+
+          console.warn(`[signal] 等待应答超时，重发 Offer (${tries}/3)`);
+          try {
+            if (pc && pc.localDescription) {
+              await publishSignal({ type: 'offer', sdp: pc.localDescription.sdp });
+            } else {
+              await startWebRTC(gen);
+            }
+          } catch (err) {
+            console.warn('重发 Offer 失败', err);
+          }
+          arm();
+        }, 6000);
+      };
+
+      arm();
+    }
+
+    async function handleMqttMessage(payload, gen) {
+      const text = typeof payload === 'string'
+        ? payload
+        : new TextDecoder().decode(payload);
+      const env = await openSignal(text);
+      if (!env) return;
+      if (gen !== connectionGen) return;
+
+      const msg = env.payload;
+      if (!msg || typeof msg !== 'object') return;
+
+      if (msg.type === 'answer') {
+        clearAnswerTimer();
+        if (!pc || pc.signalingState === 'stable') return;
+        await pc.setRemoteDescription(
+          new RTCSessionDescription({ type: 'answer', sdp: msg.sdp })
+        );
+        while (candidateQueue.length > 0) {
+          const cand = candidateQueue.shift();
+          try { await pc.addIceCandidate(cand); } catch (err) { console.warn(err); }
+        }
+      } else if (msg.type === 'candidate') {
+        const cand = msg.candidate;
+        if (!cand) return;
+        if (pc && pc.remoteDescription) {
+          try { await pc.addIceCandidate(cand); } catch (err) { console.warn(err); }
+        } else {
+          candidateQueue.push(cand);
+        }
+      }
+    }
+
+    async function connect(options = {}) {
+      if (isConnecting) return;
+
+      if (!options.isAutoReconnect) {
+        reconnectAttempt = 0;
+        clearReconnectTimers();
+      }
+
+      isConnecting = true;
+      const gen = ++connectionGen;
+
+      connectBtn.disabled = true;
+      setTunnelButtons(false);
+      if (!options.isAutoReconnect) {
+        outputEl.textContent = '';
+        setStatus('准备连接...');
+      }
+
+      candidateQueue.length = 0;
+      disposeCurrentConnection();
+
+      if (mqttClient) {
+        try { mqttClient.end(true); } catch (_) {}
+        mqttClient = null;
+      }
+
+      try {
+        setStatus('派生信令密钥...');
+        const material = await deriveSignalMaterial(SECRET);
+        if (gen !== connectionGen) return;
+        signalTopic = material.topic;
+        signalKey = material.key;
+
+        setStatus('准备 Service Worker...');
+        await ensureServiceWorker();
+        if (gen !== connectionGen) return;
+
+        setStatus('连接 MQTT...');
+        const client = mqtt.connect('wss://broker.emqx.io:8084/mqtt', {
+          clientId: 'browser-' + Math.random().toString(16).slice(2, 10),
+          keepalive: 15,
+          reconnectPeriod: 0,
+          clean: true
+        });
+        mqttClient = client;
+
+        await new Promise((resolve, reject) => {
+          const timer = setTimeout(() => reject(new Error('MQTT 连接超时')), 10000);
+          client.once('connect', () => { clearTimeout(timer); resolve(); });
+          client.once('error', (err) => { clearTimeout(timer); reject(err); });
+        });
+
+        if (gen !== connectionGen) {
+          try { client.end(true); } catch (_) {}
+          return;
+        }
+
+        console.log('[MQTT] connected, topic =', signalTopic);
+
+        await new Promise((resolve, reject) => {
+          const timer = setTimeout(() => reject(new Error('MQTT 订阅超时')), 8000);
+          client.subscribe(signalTopic, { qos: 1 }, (err) => {
+            clearTimeout(timer);
+            if (err) reject(err);
+            else resolve();
+          });
+        });
+
+        if (gen !== connectionGen) return;
+
+        client.on('message', (_, payload) => {
+          handleMqttMessage(payload, gen).catch((err) => console.warn('signal err', err));
+        });
+
+        setStatus('发送 Offer...');
+        await startWebRTC(gen);
+        if (gen !== connectionGen) return;
+        setStatus('等待 Agent 应答...');
+        startAnswerWatchdog(gen);
+      } catch (err) {
+        if (gen !== connectionGen) return;
+        console.error(err);
+        setStatus('连接出错: ' + err.message);
+        connectBtn.disabled = false;
+        scheduleReconnect('连接出错');
+      } finally {
+        isConnecting = false;
+      }
+    }
+
+    async function testGet() {
+      outputEl.textContent = 'GET 请求中...';
+      try {
+        const resp = await fetch(PROXY_URL);
+        const text = await resp.text();
+        outputEl.textContent = `[GET ${resp.status}]\n${text.slice(0, 2000)}`;
+      } catch (err) {
+        outputEl.textContent = 'ERR: ' + err.message;
+      }
+    }
+
+    async function testPost() {
+      outputEl.textContent = 'POST 请求中...';
+      try {
+        const payload = JSON.stringify({
+          hello: 'pinhole',
+          time: new Date().toISOString(),
+          pad: 'A'.repeat(200)
+        });
+        const resp = await fetch('./proxy/demo', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'x-test': 'post-123' },
+          body: payload,
+        });
+        const text = await resp.text();
+        outputEl.textContent = `[POST ${resp.status}]\n${text.slice(0, 2000)}`;
+      } catch (err) {
+        outputEl.textContent = 'ERR: ' + err.message;
+      }
+    }
+
+    async function testConcurrent() {
+      outputEl.textContent = '并发 3 请求中...';
+      const t0 = performance.now();
+      try {
+        const results = await Promise.all([
+          fetch('./proxy/?r=1').then(async r => `GET1 -> ${r.status}, len=${(await r.text()).length}`),
+          fetch('./proxy/?r=2').then(async r => `GET2 -> ${r.status}, len=${(await r.text()).length}`),
+          fetch('./proxy/demo?r=3', {
+            method: 'POST',
+            headers: { 'content-type': 'text/plain' },
+            body: 'concurrent-post-body-' + 'B'.repeat(100)
+          }).then(async r => `POST3 -> ${r.status}, body=${(await r.text()).slice(0, 120)}`),
+        ]);
+        outputEl.textContent = `耗时 ${(performance.now() - t0).toFixed(1)}ms\n` + results.join('\n');
+      } catch (err) {
+        outputEl.textContent = 'ERR: ' + err.message;
+      }
+    }
+
+    function getPortPrefix() {
+      const raw = portInput.value.trim();
+      if (!raw) return '';
+      const n = Number(raw);
+      if (!Number.isInteger(n) || n < 1 || n > 65535) {
+        alert('端口需为 1-65535 的整数');
+        return null;
+      }
+      return n + '/';
+    }
+
+    function openSite() {
+      const pp = getPortPrefix();
+      if (pp === null) return;
+      siteFrame.src = `./p/${pp}mock/index.html?t=${Date.now()}`;
+    }
+
+    async function testPortDemo() {
+      const pp = getPortPrefix();
+      if (pp === null) return;
+      const url = pp ? `./p/${pp}demo?from=port` : './proxy/demo';
+      outputEl.textContent = 'POST 请求中...';
+      try {
+        const resp = await fetch(url, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'x-test': 'port-test' },
+          body: JSON.stringify({ port: pp || 'default' })
+        });
+        const text = await resp.text();
+        outputEl.textContent = `[POST ${resp.status}] ${url}\n${text.slice(0, 2000)}`;
+      } catch (err) {
+        outputEl.textContent = 'ERR: ' + err.message;
+      }
+    }
+
+    connectBtn.addEventListener('click', () => {
+      connect().catch(console.error);
+    });
+    testBtn.addEventListener('click', testGet);
+    postBtn.addEventListener('click', testPost);
+    concurrentBtn.addEventListener('click', testConcurrent);
+    openSiteBtn.addEventListener('click', openSite);
+    openPortBtn.addEventListener('click', openSite);
+    testPortDemoBtn.addEventListener('click', testPortDemo);
+
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState !== 'visible') return;
+      if (isConnecting || reconnectTimer) return;
+
+      if (pc) {
+        const st = pc.iceConnectionState;
+        if (st === 'failed' || st === 'closed' || !dc || dc.readyState === 'closed') {
+          publishSignal({ type: 'ice-failed' }).catch(() => {});
+          scheduleReconnect('页面恢复后重连');
+        } else if (st === 'disconnected' && !disconnectTimer) {
+          setStatus('连接抖动，等待恢复...');
+          const gen = connectionGen;
+          disconnectTimer = setTimeout(() => {
+            disconnectTimer = null;
+            if (gen !== connectionGen) return;
+            if (pc && pc.iceConnectionState === 'disconnected') {
+              publishSignal({ type: 'ice-failed' }).catch(() => {});
+              scheduleReconnect('连接恢复超时');
+            }
+          }, DISCONNECT_GRACE_MS);
+        }
+      } else if (reconnectAttempt > 0) {
+        scheduleReconnect('页面恢复后重连');
+      }
+    });
+
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.addEventListener('controllerchange', async () => {
+        console.log('[SW] controllerchange');
+        if (dc && dc.readyState === 'open') {
+          try {
+            await setupBridge();
+            setStatus('隧道已建立（SW 已重新绑定）');
+          } catch (err) {
+            console.error('重新绑定 SW 失败:', err);
+          }
+        }
+      });
+    }
+  </script>
+</body>
+</html>

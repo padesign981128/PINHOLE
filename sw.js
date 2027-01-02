@@ -2,11 +2,10 @@ const SCOPE_PATH = new URL(self.registration.scope).pathname.endsWith('/')
   ? new URL(self.registration.scope).pathname
   : new URL(self.registration.scope).pathname + '/';
 
-// 例如 "/" 或 "/PINHOLE/"
 const PROXY_PREFIX = SCOPE_PATH + 'p/';
 
-function toRootPrefix() {
-  return PROXY_PREFIX.replace(/\/$/, '');
+function toRootPrefix(prefix = PROXY_PREFIX) {
+  return String(prefix || PROXY_PREFIX).replace(/\/$/, '');
 }
 
 let swPort = null;
@@ -28,42 +27,74 @@ self.addEventListener('message', (e) => {
   }
 });
 
+function parseProxyRoute(url) {
+  const path = url.pathname;
+  const rootNoSlash = toRootPrefix(PROXY_PREFIX);
+
+  if (path === rootNoSlash) {
+    return { redirect: PROXY_PREFIX + url.search };
+  }
+
+  if (!path.startsWith(PROXY_PREFIX)) return null;
+
+  const after = path.slice(PROXY_PREFIX.length);
+  const slash = after.indexOf('/');
+  const first = slash >= 0 ? after.slice(0, slash) : after;
+
+  if (/^\d{1,5}$/.test(first)) {
+    const port = parseInt(first, 10);
+    if (port >= 1 && port <= 65535) {
+      if (slash === -1) {
+        return { redirect: PROXY_PREFIX + first + '/' + url.search };
+      }
+      const rest = after.slice(slash + 1);
+      return {
+        targetPort: port,
+        internalPath: '/' + rest + url.search,
+        mountPrefix: PROXY_PREFIX + first + '/',
+      };
+    }
+  }
+
+  return {
+    targetPort: 0,
+    internalPath: '/' + after + url.search,
+    mountPrefix: PROXY_PREFIX,
+  };
+}
+
 self.addEventListener('fetch', (e) => {
   const url = new URL(e.request.url);
 
-  // /p 或 /PINHOLE/p -> 补齐末尾斜杠
-  if (url.pathname === toRootPrefix()) {
-    e.respondWith(Response.redirect(PROXY_PREFIX + url.search, 302));
+  const route = parseProxyRoute(url);
+  if (route) {
+    if (route.redirect) {
+      e.respondWith(Response.redirect(route.redirect, 302));
+      return;
+    }
+    e.respondWith(handleProxyFetch(e.request, url, 'p', route));
     return;
   }
 
-  // 1. 透明整站代理
-  if (url.pathname.startsWith(PROXY_PREFIX)) {
-    e.respondWith(handleProxyFetch(e.request, url, 'p'));
-    return;
-  }
-
-  // 2. 旧的 /proxy/ 测试路由
   if (url.pathname.includes('/proxy/')) {
-    e.respondWith(handleProxyFetch(e.request, url, 'proxy'));
+    e.respondWith(handleProxyFetch(e.request, url, 'proxy', null));
     return;
   }
 
-  // 3. 根作用域下的 Referer 保底
   if (SCOPE_PATH === '/' && e.request.referrer) {
     try {
       const refUrl = new URL(e.request.referrer);
       if (refUrl.origin === url.origin && refUrl.pathname.startsWith(PROXY_PREFIX)) {
         const p = url.pathname;
         if (p !== '/sw.js' && p !== '/index.html' && p !== '/' && !p.startsWith(PROXY_PREFIX)) {
-          e.respondWith(handleProxyFetch(e.request, url, 'fallback'));
+          e.respondWith(handleProxyFetch(e.request, url, 'fallback', null));
         }
       }
     } catch (_) {}
   }
 });
 
-async function handleProxyFetch(request, url, mode) {
+async function handleProxyFetch(request, url, mode, route) {
   if (!swPort) {
     return new Response('bridge not ready', { status: 503 });
   }
@@ -72,16 +103,22 @@ async function handleProxyFetch(request, url, mode) {
   if (nextId > 0xffffffff) nextId = 1;
 
   let internalPath;
-  if (mode === 'p') {
-    const sub = url.pathname.slice(PROXY_PREFIX.length);
-    internalPath = '/' + sub + url.search;
+  let targetPort = 0;
+  let mountPrefix = PROXY_PREFIX;
+
+  if (mode === 'p' && route) {
+    internalPath = route.internalPath;
+    targetPort = route.targetPort || 0;
+    mountPrefix = route.mountPrefix || PROXY_PREFIX;
   } else if (mode === 'proxy') {
     const marker = '/proxy/';
     const idx = url.pathname.indexOf(marker);
     const sub = url.pathname.slice(idx + marker.length);
     internalPath = '/' + sub + url.search;
+    mountPrefix = PROXY_PREFIX;
   } else {
     internalPath = url.pathname + url.search;
+    mountPrefix = PROXY_PREFIX;
   }
 
   const responsePromise = new Promise((resolve) => {
@@ -96,6 +133,8 @@ async function handleProxyFetch(request, url, mode) {
       controller: null,
       cancelled: false,
       resolved: false,
+      mountPrefix,
+      targetPort,
     });
   });
 
@@ -123,13 +162,18 @@ async function handleProxyFetch(request, url, mode) {
     headers['cookie'] = mergedCookie;
   }
 
+  const reqHeader = {
+    method: request.method,
+    path: internalPath,
+    headers,
+  };
+  if (targetPort > 0) {
+    reqHeader.targetPort = targetPort;
+  }
+
   swPort.postMessage({
     type: 'SEND',
-    data: encodeFrame(0x01, id, {
-      method: request.method,
-      path: internalPath,
-      headers,
-    }, null),
+    data: encodeFrame(0x01, id, reqHeader, null),
   });
 
   if (bodyBuf && bodyBuf.byteLength > 0) {
@@ -160,7 +204,7 @@ function handleFrame(buf) {
   const ctx = pending.get(id);
   if (!ctx) return;
 
-  if (typ === 0x04) { // RES_START
+  if (typ === 0x04) {
     ctx.meta = header || {};
     if (header && Array.isArray(header.setCookies)) {
       updateCookieJar(header.setCookies);
@@ -177,7 +221,7 @@ function handleFrame(buf) {
           lk === 'connection' || lk === 'set-cookie') {
         continue;
       }
-      const outVal = lk === 'location' ? rewriteLocation(v) : v;
+      const outVal = lk === 'location' ? rewriteLocation(v, ctx.mountPrefix) : v;
       try { responseHeaders.set(k, outVal); } catch (_) {}
     }
 
@@ -216,7 +260,7 @@ function handleFrame(buf) {
       ctx.resolve(new Response(stream, { status, headers: responseHeaders }));
     }
 
-  } else if (typ === 0x05) { // RES_BODY
+  } else if (typ === 0x05) {
     if (ctx.needsRewrite) {
       if (body && body.length > 0) ctx.chunks.push(body);
     } else if (ctx.controller && !ctx.cancelled) {
@@ -225,7 +269,7 @@ function handleFrame(buf) {
       }
     }
 
-  } else if (typ === 0x06) { // RES_END
+  } else if (typ === 0x06) {
     pending.delete(id);
 
     if (!ctx.needsRewrite) {
@@ -252,13 +296,13 @@ function handleFrame(buf) {
     if (merged.length > 0) {
       const text = new TextDecoder('utf-8').decode(merged);
       if (contentType.includes('text/html')) {
-        finalBody = new TextEncoder().encode(rewriteHtml(text));
+        finalBody = new TextEncoder().encode(rewriteHtml(text, ctx.mountPrefix));
         headers.set('content-type', 'text/html; charset=utf-8');
       } else if (contentType.includes('text/css')) {
-        finalBody = new TextEncoder().encode(rewriteCss(text));
+        finalBody = new TextEncoder().encode(rewriteCss(text, ctx.mountPrefix));
         headers.set('content-type', 'text/css; charset=utf-8');
       } else if (contentType.includes('javascript')) {
-        finalBody = new TextEncoder().encode(rewriteJs(text));
+        finalBody = new TextEncoder().encode(rewriteJs(text, ctx.mountPrefix));
         headers.set('content-type', 'application/javascript; charset=utf-8');
       }
     }
@@ -269,7 +313,7 @@ function handleFrame(buf) {
       headers,
     }));
 
-  } else if (typ === 0x07) { // RES_ERROR
+  } else if (typ === 0x07) {
     pending.delete(id);
     const msg = (header && header.message) || 'Agent error';
     if (ctx.controller && !ctx.cancelled) {
@@ -292,9 +336,11 @@ function getHeaderCI(obj, name) {
   return '';
 }
 
-function rewriteLocation(loc) {
+function rewriteLocation(loc, mountPrefix = PROXY_PREFIX) {
   if (!loc) return loc;
   if (loc.startsWith('//')) return loc;
+
+  const prefix = mountPrefix || PROXY_PREFIX;
 
   if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(loc)) {
     try {
@@ -310,23 +356,23 @@ function rewriteLocation(loc) {
   }
 
   if (loc.startsWith('/')) {
-    if (loc.startsWith(PROXY_PREFIX)) return loc;
-    return PROXY_PREFIX + loc.slice(1);
+    if (loc.startsWith(prefix)) return loc;
+    return prefix + loc.slice(1);
   }
   return loc;
 }
 
-function rewriteCss(css) {
+function rewriteCss(css, mountPrefix = PROXY_PREFIX) {
   if (!css) return css;
-  const root = toRootPrefix();
+  const root = toRootPrefix(mountPrefix);
   return css
     .replace(/url\(\s*(["']?)\x2f(?!\x2f)/gi, (_, q) => `url(${q}${root}/`)
     .replace(/@import\s+(["'])\x2f(?!\x2f)/gi, (_, q) => `@import ${q}${root}/`);
 }
 
-function rewriteJs(js) {
+function rewriteJs(js, mountPrefix = PROXY_PREFIX) {
   if (!js) return js;
-  const root = toRootPrefix();
+  const root = toRootPrefix(mountPrefix);
   const rootNoSlash = root.slice(1);
 
   js = js.replace(
@@ -348,18 +394,16 @@ function rewriteJs(js) {
   return js;
 }
 
-function rewriteHtml(html) {
+function rewriteHtml(html, mountPrefix = PROXY_PREFIX) {
   if (!html) return html;
   if (html.includes('data-pinhole-shim="1"')) return html;
 
-  const root = toRootPrefix();
+  const root = toRootPrefix(mountPrefix);
   const rootNoSlash = root.slice(1);
   let out = html;
 
-  // 重写内联 onclick / <script> 中的 location.assign('/...') 等
-  out = rewriteJs(out);
+  out = rewriteJs(out, mountPrefix);
 
-  // 仅当原页面本身有 <base href="/..."> 时才改写，不凭空注入 <base>
   out = out.replace(
     /<base\b[^>]*href\s*=\s*(["'])\x2f(?!\x2f)([^"']*)\1[^>]*>/gi,
     (match, quote, rest) => {
@@ -371,7 +415,6 @@ function rewriteHtml(html) {
     }
   );
 
-  // 根相对属性
   out = out.replace(
     /\b(href|src|action|poster|formaction|data)\s*=\s*(["'])\x2f(?!\x2f)([^"']*)\2/gi,
     (match, attr, quote, rest) => {
@@ -380,7 +423,6 @@ function rewriteHtml(html) {
     }
   );
 
-  // 无引号属性
   out = out.replace(
     /\b(href|src|action)\s*=\x2f(?!\x2f)([^\s>]+)/gi,
     (match, attr, rest) => {
@@ -389,7 +431,6 @@ function rewriteHtml(html) {
     }
   );
 
-  // srcset
   out = out.replace(
     /\bsrcset\s*=\s*(["'])([^"']+)\1/gi,
     (match, quote, val) => {
@@ -404,10 +445,9 @@ function rewriteHtml(html) {
     }
   );
 
-  // style 内联 url(/...)
   out = out.replace(/url\(\s*(["']?)\x2f(?!\x2f)/gi, (_, q) => `url(${q}${root}/`);
 
-  const shim = buildShimScript();
+  const shim = buildShimScript(mountPrefix);
   if (/<head[^>]*>/i.test(out)) {
     out = out.replace(/<head[^>]*>/i, (m) => `${m}\n${shim}\n`);
   } else {
@@ -416,9 +456,9 @@ function rewriteHtml(html) {
   return out;
 }
 
-function buildShimScript() {
-  const prefix = PROXY_PREFIX;
-  const root = toRootPrefix();
+function buildShimScript(mountPrefix = PROXY_PREFIX) {
+  const prefix = mountPrefix || PROXY_PREFIX;
+  const root = toRootPrefix(prefix);
   return `<script data-pinhole-shim="1">
 (function(){
   var P = ${JSON.stringify(prefix)};

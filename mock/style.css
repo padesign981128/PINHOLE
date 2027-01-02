@@ -1,0 +1,7 @@
+body {
+  background: #f0f8ff;
+  color: #123;
+  font-family: system-ui, sans-serif;
+  padding: 12px;
+}
+button { margin: 4px; padding: 6px 10px; }
